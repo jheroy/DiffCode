@@ -5835,17 +5835,39 @@ struct AlmaMarkdownView: View, Equatable {
                     return Self.plainText(for: block, repoRootPath: resolvedRepoRoot)
                 }
             }
+            selectionCoordinator.documentMarkdownResolver = { segIdx in
+                guard segIdx >= 0, segIdx < coalescedSegments.count else { return nil }
+                switch coalescedSegments[segIdx] {
+                case let .prose(blocks, _):
+                    return AlmaNativeMarkdownSelectionSerializer.serializeMarkdownBlocks(blocks)
+                case let .standalone(block, _):
+                    return AlmaNativeMarkdownSelectionSerializer.serializeMarkdownBlock(block)
+                }
+            }
         } else if let lazyRows {
             selectionCoordinator.documentRowCount = lazyRows.count
             selectionCoordinator.documentPlainTextResolver = { rowIdx in
                 guard rowIdx >= 0, rowIdx < lazyRows.count else { return nil }
                 return Self.plainText(for: lazyRows[rowIdx], repoRootPath: resolvedRepoRoot)
             }
+            selectionCoordinator.documentMarkdownResolver = { rowIdx in
+                guard rowIdx >= 0, rowIdx < lazyRows.count else { return nil }
+                switch lazyRows[rowIdx] {
+                case let .block(block, _):
+                    return AlmaNativeMarkdownSelectionSerializer.serializeMarkdownBlock(block)
+                case let .listItem(item, ordered, number, _, _, _, _):
+                    return AlmaNativeMarkdownSelectionSerializer.serializeListItem(item, ordered: ordered, number: number, depth: 0)
+                }
+            }
         } else {
             selectionCoordinator.documentRowCount = allBlocks.count
             selectionCoordinator.documentPlainTextResolver = { blockIdx in
                 guard blockIdx >= 0, blockIdx < allBlocks.count else { return nil }
                 return Self.plainText(for: allBlocks[blockIdx], repoRootPath: resolvedRepoRoot)
+            }
+            selectionCoordinator.documentMarkdownResolver = { blockIdx in
+                guard blockIdx >= 0, blockIdx < allBlocks.count else { return nil }
+                return AlmaNativeMarkdownSelectionSerializer.serializeMarkdownBlock(allBlocks[blockIdx])
             }
         }
         selectionCoordinator.onExternalSelectionChanged = onExternalSelectionChanged
@@ -6638,13 +6660,35 @@ struct MarkdownTableView: View {
     }
 
     /// Reconstructs clean GFM pipe-table Markdown from parsed cells and alignments.
-    static func markdownSource(
+    nonisolated static func markdownSource(
         headers: [String],
         alignments: [MarkdownTableAlignment],
         rows: [[String]]
     ) -> String {
+        func escapeCell(_ raw: String) -> String {
+            let singleLine = raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .replacingOccurrences(of: "\n", with: "<br>")
+            var out = ""
+            out.reserveCapacity(singleLine.count + 4)
+            var backslashes = 0
+            for ch in singleLine {
+                if ch == "\\" {
+                    backslashes += 1
+                    out.append(ch)
+                } else if ch == "|" {
+                    out.append(backslashes % 2 == 0 ? "\\|" : "|")
+                    backslashes = 0
+                } else {
+                    backslashes = 0
+                    out.append(ch)
+                }
+            }
+            return out
+        }
         func escapedRow(_ cells: [String]) -> String {
-            "| " + cells.map { $0.replacingOccurrences(of: "|", with: "\\|") }.joined(separator: " | ") + " |"
+            "| " + cells.map(escapeCell).joined(separator: " | ") + " |"
         }
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
         guard colCount > 0 else { return "" }
@@ -7473,7 +7517,10 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
     }
 
     @MainActor
-    final class TableCanvasNSView: NSView, NSMenuItemValidation, AlmaScrollGatedCursorTarget {
+    final class TableCanvasNSView: NSView, NSMenuItemValidation, AlmaScrollGatedCursorTarget, AlmaMarkdownCopyActionResponder {
+        var markdownHeaders: [String] = []
+        var markdownAlignments: [MarkdownTableAlignment] = []
+        var markdownRows: [[String]] = []
         fileprivate var preparedLayout: MarkdownTablePreparedLayoutCache.Layout? {
             didSet {
                 if preparedLayout !== oldValue {
@@ -7849,6 +7896,16 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             }
         }
 
+        @objc func copyAsMarkdown(_ sender: Any?) {
+            if let coordinator = selectionCoordinator, !coordinator.selectedText.isEmpty {
+                coordinator.copySelectedMarkdownToPasteboard()
+                return
+            }
+            if let md = selectedTableMarkdown(), !md.isEmpty {
+                AgentSnapshotClipboard.copyText(md)
+            }
+        }
+
         @objc override func selectAll(_ sender: Any?) {
             if let coordinator = selectionCoordinator, coordinator.supportsMultiBlockSelection {
                 coordinator.selectAllBlocks(in: nil)
@@ -7861,7 +7918,8 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         }
 
         @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-            if menuItem.action == #selector(copy(_:)) {
+            if menuItem.action == #selector(copy(_:))
+                || menuItem.action == #selector(AlmaMarkdownCopyActionResponder.copyAsMarkdown(_:)) {
                 return !(selectionCoordinator?.selectedText.isEmpty ?? true) || selectedTableSubstring() != nil
             }
             if menuItem.action == #selector(selectAll(_:)) {
@@ -7885,6 +7943,7 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                 copyItem.keyEquivalentModifierMask = .command
                 copyItem.target = self
                 menu.addItem(copyItem)
+                menu.addItem(AlmaMarkdownCopyUI.makeMenuItem(target: self))
             }
             if !tablePlainText().isEmpty {
                 let selectAllItem = NSMenuItem(title: L("Select All", "全选"), action: #selector(selectAll(_:)), keyEquivalent: "a")
@@ -7906,9 +7965,23 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         func selectedTableSubstring() -> String? {
             guard let range = tableLogicalSelectionRange, range.length > 0 else { return nil }
             let ns = tablePlainText() as NSString
-            let sub = AlmaMarkdownSelectionCoordinator.safeUTF16Substring(in: ns, range: range)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return sub.isEmpty ? nil : sub
+            let raw = AlmaMarkdownSelectionCoordinator.safeUTF16Substring(in: ns, range: range)
+                .trimmingCharacters(in: CharacterSet.newlines)
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : raw
+        }
+
+        func selectedTableMarkdown() -> String? {
+            let sub = selectedTableSubstring()
+            guard let sub, !sub.isEmpty else { return nil }
+            let full = tablePlainText()
+            let md = AlmaNativeMarkdownSelectionSerializer.serializeTableSelection(
+                headers: markdownHeaders,
+                alignments: markdownAlignments,
+                rows: markdownRows,
+                selectedPlainText: sub,
+                fullTablePlainText: full
+            )
+            return md.isEmpty ? sub : md
         }
 
         func tableCharIndex(at docPt: CGPoint, in host: NSView) -> Int {
@@ -8547,9 +8620,11 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             view.unregisterFromScrollGateCursorRefresh()
             view.teardownActiveCellTextView()
             view.tableLogicalSelectionRange = nil
-            view.selectionCoordinator?.unregisterTableView(view)
             view.preparedLayout = nil
             view.documentRowIndex = nil
+            view.markdownHeaders = []
+            view.markdownAlignments = []
+            view.markdownRows = []
             view.hasHorizontalScrollWrapper = false
             view.allowsHorizontalScroll = false
             view.selectionCoordinator = nil
@@ -8594,6 +8669,9 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         view.hasHorizontalScrollWrapper = hasHorizontalScrollWrapper
         view.allowsHorizontalScroll = allowsHorizontalScroll
         view.documentRowIndex = rowIndex
+        view.markdownHeaders = headers
+        view.markdownAlignments = alignments
+        view.markdownRows = rows
         view.selectionCoordinator = selectionCoordinator
         view.onOpenURL = onOpenURL
         view.preparedLayout = resolvedLayout
@@ -8606,6 +8684,9 @@ struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         nsView.hasHorizontalScrollWrapper = hasHorizontalScrollWrapper
         nsView.allowsHorizontalScroll = allowsHorizontalScroll
         nsView.documentRowIndex = rowIndex
+        nsView.markdownHeaders = headers
+        nsView.markdownAlignments = alignments
+        nsView.markdownRows = rows
         nsView.selectionCoordinator = selectionCoordinator
         nsView.onOpenURL = onOpenURL
         nsView.preparedLayout = resolvedLayout
@@ -9880,6 +9961,7 @@ private struct MarkdownCodeBlockView: View {
                         textStyle: mermaidStyle,
                         availableWidth: effectiveAvailableWidth
                     )
+                    .environment(\.almaMermaidDiagramSource, code)
                     .frame(minWidth: innerViewport, alignment: .center)
                     .padding(10)
 
@@ -10874,7 +10956,9 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     @ObservationIgnored private weak var externalCustomSourceView: NSView?
     @ObservationIgnored private var externalCustomLocalRect: CGRect = .zero
     @ObservationIgnored private var externalCustomClearHandler: (() -> Void)?
+    @ObservationIgnored private var externalCustomCopyAsMarkdownHandler: ((@escaping @MainActor (Bool) -> Void) -> Void)?
     @ObservationIgnored var documentPlainTextResolver: ((Int) -> String?)?
+    @ObservationIgnored var documentMarkdownResolver: ((Int) -> String?)?
     @ObservationIgnored var onAskSelection: ((String) -> Void)?
     @ObservationIgnored var onCiteSelection: ((String, String?, String?, String?) -> Void)?
     @ObservationIgnored var onSideChatSelection: ((String) -> Void)?
@@ -11048,6 +11132,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             externalCustomSourceView = nil
             externalCustomLocalRect = .zero
             externalCustomClearHandler = nil
+            externalCustomCopyAsMarkdownHandler = nil
             clearExternal?()
         }
         clearMultiBlockTextViewHighlights(except: textView)
@@ -11160,6 +11245,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             externalCustomSourceView = nil
             externalCustomLocalRect = .zero
             externalCustomClearHandler = nil
+            externalCustomCopyAsMarkdownHandler = nil
             clearExternal?()
         }
         let spansMultiple = ordered.count + orderedTables.count > 1
@@ -11360,6 +11446,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         externalCustomSourceView = nil
         externalCustomLocalRect = .zero
         externalCustomClearHandler = nil
+        externalCustomCopyAsMarkdownHandler = nil
         let wasAnnotating = isAnnotatingCitation
         isAnnotatingCitation = false
         suppressFloatingPill = false
@@ -11405,6 +11492,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         prefix: String? = nil,
         suffix: String? = nil,
         suppressFloatingPill: Bool = false,
+        onCopyAsMarkdown: ((@escaping @MainActor (Bool) -> Void) -> Void)? = nil,
         onClear: @escaping () -> Void
     ) {
         if let hostWindow = documentHostView?.window,
@@ -11422,6 +11510,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             let prevClear = externalCustomClearHandler
             externalCustomSourceView = nil
             externalCustomClearHandler = nil
+            externalCustomCopyAsMarkdownHandler = nil
             prevClear?()
         }
         clearMultiBlockTextViewHighlights(except: nil)
@@ -11442,6 +11531,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         externalCustomSourceView = sourceView
         externalCustomLocalRect = localRect
         externalCustomClearHandler = onClear
+        externalCustomCopyAsMarkdownHandler = onCopyAsMarkdown
         selectedText = trimmed
         selectedPrefix = prefix
         selectedSuffix = suffix
@@ -11459,6 +11549,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     func clearExternalCustomSelectionIfActive(from sourceView: NSView) {
         guard externalCustomSourceView === sourceView else { return }
         externalCustomClearHandler = nil
+        externalCustomCopyAsMarkdownHandler = nil
         clearSelection()
     }
 
@@ -11467,6 +11558,30 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         guard !trimmed.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(trimmed, forType: .string)
+    }
+
+    var canCopySelectionAsMarkdown: Bool {
+        !selectedText.isEmpty
+    }
+
+    func copySelectedMarkdownToPasteboard(completion: (@MainActor (Bool) -> Void)? = nil) {
+        if let externalHandler = externalCustomCopyAsMarkdownHandler {
+            externalHandler(completion ?? { _ in })
+            return
+        }
+        let md = resolveJoinedSelection(
+            mountedOrdered: activeSelectedTextViews,
+            mountedTables: activeSelectedTableViews,
+            logical: logicalSelection,
+            asMarkdown: true
+        )
+        let finalText = md.isEmpty ? selectedText.trimmingCharacters(in: .whitespacesAndNewlines) : md
+        guard !finalText.isEmpty else {
+            completion?(false)
+            return
+        }
+        AgentSnapshotClipboard.copyText(finalText)
+        completion?(true)
     }
 
     func beginCitationAnnotation() {
@@ -12050,11 +12165,48 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         mountedTables: [MarkdownNativeTableRepresentable.TableCanvasNSView] = [],
         logical: LogicalSelection?
     ) -> String {
-        guard let logical, logical.endRow >= logical.startRow, documentPlainTextResolver != nil else {
-            var items: [String] = mountedOrdered.compactMap { Self.selectedSubstring(in: $0) }
-            items.append(contentsOf: mountedTables.compactMap { $0.selectedTableSubstring() })
+        resolveJoinedSelection(
+            mountedOrdered: mountedOrdered,
+            mountedTables: mountedTables,
+            logical: logical,
+            asMarkdown: false
+        )
+    }
+
+    private func resolveJoinedSelection(
+        mountedOrdered: [AlmaSelectableMarkdownText.SelectableTextView],
+        mountedTables: [MarkdownNativeTableRepresentable.TableCanvasNSView] = [],
+        logical: LogicalSelection?,
+        asMarkdown: Bool
+    ) -> String {
+        if asMarkdown && mountedOrdered.isEmpty && mountedTables.isEmpty {
+            if let tv = activeTextView as? AlmaSelectableMarkdownText.SelectableTextView,
+               let md = tv.selectedMarkdown() {
+                return md
+            }
+            if let tv = activeTextView, let storage = tv.textStorage {
+                let md = AlmaNativeMarkdownSelectionSerializer.serializeAttributedSelection(
+                    storage,
+                    range: tv.selectedRange()
+                )
+                if !md.isEmpty { return md }
+            }
+            return selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let canUseLogical = logical != nil
+            && logical!.endRow >= logical!.startRow
+            && (asMarkdown || documentPlainTextResolver != nil)
+        guard canUseLogical, let logical else {
+            var items: [String] = mountedOrdered.compactMap {
+                asMarkdown ? $0.selectedMarkdown() : Self.selectedSubstring(in: $0)
+            }
+            items.append(contentsOf: mountedTables.compactMap {
+                asMarkdown ? $0.selectedTableMarkdown() : $0.selectedTableSubstring()
+            })
             return items.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
         }
+
         var byRow: [Int: [AlmaSelectableMarkdownText.SelectableTextView]] = [:]
         for tv in mountedOrdered {
             if let rowIdx = tv.documentRowIndex {
@@ -12067,9 +12219,32 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                 tableByRow[rowIdx] = tbl
             }
         }
+
+        func resolveOffscreenRow(_ rowIdx: Int) -> String? {
+            if asMarkdown && rowIdx > logical.startRow && rowIdx < logical.endRow,
+               let mdRow = documentMarkdownResolver?(rowIdx)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !mdRow.isEmpty {
+                return mdRow
+            }
+            guard let plain = documentPlainTextResolver?(rowIdx) else { return nil }
+            let ns = plain as NSString
+            let start = (rowIdx == logical.startRow) ? max(0, min(ns.length, logical.startChar)) : 0
+            let end = (rowIdx == logical.endRow) ? max(start, min(ns.length, logical.endChar)) : ns.length
+            if asMarkdown && start == 0 && end >= ns.length,
+               let mdRow = documentMarkdownResolver?(rowIdx)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !mdRow.isEmpty {
+                return mdRow
+            }
+            guard end > start else { return nil }
+            let sub = Self.safeUTF16Substring(in: ns, range: NSRange(location: start, length: end - start))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return sub.isEmpty ? nil : sub
+        }
+
         var chunks: [String] = []
         for rowIdx in logical.startRow...logical.endRow {
-            if let tbl = tableByRow[rowIdx], let sub = tbl.selectedTableSubstring() {
+            if let tbl = tableByRow[rowIdx],
+               let sub = asMarkdown ? tbl.selectedTableMarkdown() : tbl.selectedTableSubstring() {
                 chunks.append(sub)
             } else if let tvs = byRow[rowIdx], !tvs.isEmpty {
                 let isSingleTableCellWithWiderLogical = tvs.count == 1
@@ -12077,33 +12252,17 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                     && (logical.endRow > logical.startRow
                         || logical.startChar != (tvs[0].explicitRowCharOffset ?? 0) + tvs[0].selectedRange().location
                         || logical.endChar != (tvs[0].explicitRowCharOffset ?? 0) + NSMaxRange(tvs[0].selectedRange()))
-                if isSingleTableCellWithWiderLogical, let plain = documentPlainTextResolver?(rowIdx) {
-                    let ns = plain as NSString
-                    let start = (rowIdx == logical.startRow) ? max(0, min(ns.length, logical.startChar)) : 0
-                    let end = (rowIdx == logical.endRow) ? max(start, min(ns.length, logical.endChar)) : ns.length
-                    if end > start {
-                        let sub = Self.safeUTF16Substring(in: ns, range: NSRange(location: start, length: end - start))
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !sub.isEmpty { chunks.append(sub) }
-                    }
+                if isSingleTableCellWithWiderLogical, let fallback = resolveOffscreenRow(rowIdx) {
+                    chunks.append(fallback)
                 } else {
                     for tv in tvs {
-                        if let sub = Self.selectedSubstring(in: tv) {
+                        if let sub = asMarkdown ? tv.selectedMarkdown() : Self.selectedSubstring(in: tv) {
                             chunks.append(sub)
                         }
                     }
                 }
-            } else if let plain = documentPlainTextResolver?(rowIdx) {
-                let ns = plain as NSString
-                let start = (rowIdx == logical.startRow) ? max(0, min(ns.length, logical.startChar)) : 0
-                let end = (rowIdx == logical.endRow) ? max(start, min(ns.length, logical.endChar)) : ns.length
-                if end > start {
-                    let sub = Self.safeUTF16Substring(in: ns, range: NSRange(location: start, length: end - start))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !sub.isEmpty {
-                        chunks.append(sub)
-                    }
-                }
+            } else if let offscreen = resolveOffscreenRow(rowIdx) {
+                chunks.append(offscreen)
             }
         }
         return chunks.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -12811,9 +12970,10 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                 return event
             }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if flags == .command,
+            if (flags == .command || flags == [.command, .option]),
                event.charactersIgnoringModifiers?.lowercased() == "c",
                !selectedText.isEmpty {
+                let isMarkdownCopy = (flags == [.command, .option])
                 let fr = targetWindow.firstResponder
                 let responderHandlesCopy: Bool = {
                     if let frTV = fr as? AlmaSelectableMarkdownText.SelectableTextView {
@@ -12825,6 +12985,9 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                     if let frMermaid = fr as? MermaidTextSelectionNSView, frMermaid === externalCustomSourceView {
                         return true
                     }
+                    if let frWeb = fr as? AlmaWKWebView, frWeb === externalCustomSourceView {
+                        return true
+                    }
                     return false
                 }()
                 let isEditingOrSelectingOtherText: Bool = {
@@ -12833,7 +12996,11 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                     return !responderHandlesCopy && frTV.selectedRange().length > 0
                 }()
                 if !responderHandlesCopy && !isEditingOrSelectingOtherText {
-                    copySelectedTextToPasteboard()
+                    if isMarkdownCopy {
+                        copySelectedMarkdownToPasteboard()
+                    } else {
+                        copySelectedTextToPasteboard()
+                    }
                     return nil
                 }
             }
@@ -13001,6 +13168,7 @@ extension EnvironmentValues {
 
 extension NSAttributedString.Key {
     static let almaInlineCodeChip = NSAttributedString.Key("dif.almaInlineCodeChip")
+    static let almaInlineCodeSemantic = NSAttributedString.Key("dif.almaInlineCodeSemantic")
 }
 
 /// Lightweight AppKit `NSTextView` wrapper supporting exact substring selection, context menu actions,
@@ -13417,7 +13585,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownRowIndex) private var rowIndex
 
-    final class SelectableTextView: NSTextView, AlmaScrollGatedCursorTarget {
+    final class SelectableTextView: NSTextView, AlmaScrollGatedCursorTarget, AlmaMarkdownCopyActionResponder {
         weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator? {
             didSet {
                 if oldValue !== selectionCoordinator {
@@ -13431,6 +13599,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         var mountGeneration: Int = 0
         var explicitRowCharOffset: Int?
         var tableCellID: String?
+        var markdownHeadingLevel: Int?
         var needsDeferredSelectionSync = false
         var isDeferredSyncDispatched = false
         var isDraggingSelection = false
@@ -14178,6 +14347,25 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             publishSelectionIfNeeded()
         }
 
+        func selectedMarkdown() -> String? {
+            let range = selectedRange()
+            guard range.location != NSNotFound, range.length > 0, let storage = textStorage else {
+                return nil
+            }
+            let codeLang: String? = {
+                guard let key = lastAppliedPrestyledKey else { return nil }
+                if key.kind == 1 { return "diff" }
+                return key.lang
+            }()
+            let md = AlmaNativeMarkdownSelectionSerializer.serializeAttributedSelection(
+                storage,
+                range: range,
+                headingLevel: markdownHeadingLevel,
+                codeBlockLanguage: codeLang
+            )
+            return md.isEmpty ? nil : md
+        }
+
         override func copy(_ sender: Any?) {
             if let coordinator = selectionCoordinator, coordinator.hasMultiBlockSelection {
                 coordinator.copySelectedTextToPasteboard()
@@ -14186,10 +14374,25 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             super.copy(sender)
         }
 
+        @objc func copyAsMarkdown(_ sender: Any?) {
+            if let coordinator = selectionCoordinator, coordinator.hasMultiBlockSelection {
+                coordinator.copySelectedMarkdownToPasteboard()
+                return
+            }
+            if let md = selectedMarkdown(), !md.isEmpty {
+                AgentSnapshotClipboard.copyText(md)
+                return
+            }
+            copy(sender)
+        }
+
         override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
             if menuItem.action == #selector(copy(_:)),
                selectionCoordinator?.hasMultiBlockSelection == true {
                 return true
+            }
+            if menuItem.action == #selector(AlmaMarkdownCopyActionResponder.copyAsMarkdown(_:)) {
+                return selectionCoordinator?.hasMultiBlockSelection == true || selectedRange().length > 0
             }
             return super.validateMenuItem(menuItem)
         }
@@ -14302,6 +14505,22 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 customItems.append(sideItem)
             }
 
+            func appendingBaseItemsWithCopyMarkdown(to menu: NSMenu) {
+                var inserted = false
+                for item in baseMenu.items {
+                    if let copy = item.copy() as? NSMenuItem {
+                        menu.addItem(copy)
+                        if copy.action == #selector(NSText.copy(_:)) {
+                            menu.addItem(AlmaMarkdownCopyUI.makeMenuItem(target: self))
+                            inserted = true
+                        }
+                    }
+                }
+                if !inserted {
+                    menu.insertItem(AlmaMarkdownCopyUI.makeMenuItem(target: self), at: 0)
+                }
+            }
+
             if hasMulti {
                 let menu = NSMenu()
                 for item in customItems { menu.addItem(item) }
@@ -14314,22 +14533,17 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 copyItem.keyEquivalentModifierMask = .command
                 copyItem.target = self
                 menu.addItem(copyItem)
+                menu.addItem(AlmaMarkdownCopyUI.makeMenuItem(target: self))
                 return appendingDocumentItems(to: menu)
             }
 
+            let menu = NSMenu()
             if !customItems.isEmpty {
-                let menu = NSMenu()
                 for item in customItems { menu.addItem(item) }
                 menu.addItem(.separator())
-                for item in baseMenu.items {
-                    if let copy = item.copy() as? NSMenuItem {
-                        menu.addItem(copy)
-                    }
-                }
-                return appendingDocumentItems(to: menu)
             }
-            guard !documentItems.isEmpty else { return baseMenu }
-            return appendingDocumentItems(to: copiedBaseMenu())
+            appendingBaseItemsWithCopyMarkdown(to: menu)
+            return appendingDocumentItems(to: menu)
         }
 
         @objc private func handleCopyMultiBlock(_ sender: Any?) {
@@ -14749,6 +14963,9 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 if abs(totalBaseline) > 0.001 {
                     attrs[.baselineOffset] = totalBaseline
                 }
+                if run.style.isCode || run.style.isKbd {
+                    attrs[.almaInlineCodeSemantic] = NSNumber(value: true)
+                }
                 if run.style.isHighlight {
                     attrs[.backgroundColor] = MarkdownTypographyStyle.highlightBackgroundNS
                 } else if (run.style.isCode || run.style.isKbd), run.style.link == nil {
@@ -14952,6 +15169,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             tv.documentRowIndex = nil
             tv.explicitRowCharOffset = nil
             tv.tableCellID = nil
+            tv.markdownHeadingLevel = nil
             tv.needsDeferredSelectionSync = false
             tv.isDeferredSyncDispatched = false
             tv.isPublishScheduled = false
@@ -15001,6 +15219,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         let tv = Pool.acquireInline()
         tv.delegate = context.coordinator
         tv.documentRowIndex = rowIndex
+        tv.markdownHeadingLevel = resolvedHeadingLevel
         tv.selectionCoordinator = selectionCoordinator
         tv.onOpenURL = onOpenURL
         tv.linkTextAttributes = [
@@ -15034,9 +15253,17 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         return tv
     }
 
+    private var resolvedHeadingLevel: Int? {
+        if case let .heading(level) = role {
+            return min(6, max(1, level))
+        }
+        return isHeading ? 1 : nil
+    }
+
     func updateNSView(_ nsView: SelectableTextView, context: Context) {
         context.coordinator.parent = self
         nsView.documentRowIndex = rowIndex
+        nsView.markdownHeadingLevel = resolvedHeadingLevel
         nsView.selectionCoordinator = selectionCoordinator
         nsView.onOpenURL = onOpenURL
         let (sig, resolvedTypography) = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
@@ -15636,7 +15863,7 @@ private struct AlmaMarkdownSelectionOverlay: View {
     private static let annotationArrowHeight: CGFloat = 8
 
     @State private var resolvedAnchor: ResolvedAnchor? = nil
-    @State private var pillSize: CGSize = CGSize(width: 232, height: 28)
+    @State private var pillSize: CGSize = CGSize(width: 264, height: 28)
     @State private var annotationBubbleSize: CGSize = CGSize(
         width: 340,
         height: AlmaMultilineAnnotationEditor.defaultHeight(forLines: 3) + 86
@@ -15796,6 +16023,23 @@ private struct AlmaMarkdownSelectionOverlay: View {
                 }
                 .buttonStyle(.plain)
                 .difHelp(L("Open selection in a focused side chat drawer", "用选中内容打开旁聊深入讨论"))
+            }
+
+            if coordinator.canCopySelectionAsMarkdown {
+                if coordinator.onAskSelection != nil
+                    || coordinator.onCiteSelection != nil
+                    || coordinator.onSideChatSelection != nil {
+                    Rectangle()
+                        .fill(Color.difHairline)
+                        .frame(width: 1, height: 14)
+                }
+
+                AlmaCopyAsMarkdownPillButton(
+                    resetID: coordinator.selectionVersion,
+                    verticalPadding: 4
+                ) { completion in
+                    coordinator.copySelectedMarkdownToPasteboard(completion: completion)
+                }
             }
         }
         .padding(.horizontal, 4)
@@ -16564,5 +16808,442 @@ private struct AlmaStreamingTailRevealModifier: ViewModifier {
                     }
                 }
             }
+    }
+}
+
+// MARK: - Native Markdown Selection Serializer
+
+enum AlmaNativeMarkdownSelectionSerializer {
+    private struct SemanticRunStyle: Equatable {
+        let isCode: Bool
+        let isBold: Bool
+        let isItalic: Bool
+        let isStrike: Bool
+        let linkHref: String?
+    }
+
+    private struct SemanticRun {
+        var text: String
+        let style: SemanticRunStyle
+    }
+
+    nonisolated static func maxBacktickRun(in text: String) -> Int {
+        var maxRun = 0
+        var cur = 0
+        for ch in text {
+            if ch == "`" {
+                cur += 1
+                if cur > maxRun { maxRun = cur }
+            } else {
+                cur = 0
+            }
+        }
+        return maxRun
+    }
+
+    nonisolated static func makeInlineCode(_ raw: String) -> String {
+        let text = raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        guard !text.isEmpty else { return "" }
+        let ticks = String(repeating: "`", count: maxBacktickRun(in: text) + 1)
+        let needsPad = text.hasPrefix("`") || text.hasSuffix("`")
+            || (text.hasPrefix(" ") && text.hasSuffix(" ") && !text.trimmingCharacters(in: .whitespaces).isEmpty)
+        return needsPad ? "\(ticks) \(text) \(ticks)" : "\(ticks)\(text)\(ticks)"
+    }
+
+    nonisolated static func makeFence(_ raw: String, language: String?) -> String {
+        var body = raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        if body.hasSuffix("\n") {
+            body.removeLast()
+        }
+        let ticks = String(repeating: "`", count: max(3, maxBacktickRun(in: body) + 1))
+        let cleanLang = (language ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace)
+            .first
+            .map(String.init) ?? ""
+        return "\(ticks)\(cleanLang)\n\(body)\n\(ticks)"
+    }
+
+    nonisolated static func serializeMermaidSource(_ source: String) -> String {
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return makeFence(source, language: "mermaid")
+    }
+
+    nonisolated static func preservingOuterWhitespace(_ inner: String, open: String, close: String) -> String {
+        guard !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return inner }
+        var startIdx = inner.startIndex
+        while startIdx < inner.endIndex, inner[startIdx].isWhitespace {
+            startIdx = inner.index(after: startIdx)
+        }
+        var endIdx = inner.endIndex
+        while endIdx > startIdx {
+            let prev = inner.index(before: endIdx)
+            if inner[prev].isWhitespace {
+                endIdx = prev
+            } else {
+                break
+            }
+        }
+        return "\(inner[..<startIdx])\(open)\(inner[startIdx..<endIdx])\(close)\(inner[endIdx...])"
+    }
+
+    nonisolated static func wrapInline(_ marker: String, _ inner: String) -> String {
+        preservingOuterWhitespace(inner, open: marker, close: marker)
+    }
+
+    nonisolated static func formatDestination(_ url: String) -> String {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let needsAngle = trimmed.contains { $0.isWhitespace || $0 == "(" || $0 == ")" || $0 == "<" || $0 == ">" }
+        if needsAngle {
+            let safe = trimmed
+                .replacingOccurrences(of: "<", with: "%3C")
+                .replacingOccurrences(of: ">", with: "%3E")
+            return "<\(safe)>"
+        }
+        return trimmed
+    }
+
+    nonisolated static func serializeTableSelection(
+        headers: [String],
+        alignments: [MarkdownTableAlignment],
+        rows: [[String]],
+        selectedPlainText: String?,
+        fullTablePlainText: String?
+    ) -> String {
+        let rawSelected = (selectedPlainText ?? "").trimmingCharacters(in: .newlines)
+        guard !rawSelected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        let rawFull = (fullTablePlainText ?? "").trimmingCharacters(in: .newlines)
+        if !headers.isEmpty,
+           !rawFull.isEmpty,
+           normalizedWhitespace(rawSelected) == normalizedWhitespace(rawFull) {
+            return MarkdownTableView.markdownSource(headers: headers, alignments: alignments, rows: rows)
+        }
+        let rawLines = rawSelected
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty || $0.contains("\t") }
+        let matrix = rawLines.map { line in
+            line.split(separator: "\t", omittingEmptySubsequences: false).map { cell in
+                String(cell).trimmingCharacters(in: CharacterSet(charactersIn: " "))
+            }
+        }
+        let colCount = matrix.map(\.count).max() ?? 0
+        guard matrix.count > 1 || colCount > 1 else {
+            return rawSelected.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let subHeaders = matrix[0]
+        let subRows = Array(matrix.dropFirst())
+        let subAligns: [MarkdownTableAlignment] = (0..<colCount).map { idx in
+            idx < alignments.count ? alignments[idx] : .leading
+        }
+        return MarkdownTableView.markdownSource(headers: subHeaders, alignments: subAligns, rows: subRows)
+    }
+
+    nonisolated private static func normalizedWhitespace(_ s: String) -> String {
+        s.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    nonisolated private static func blockquoteDepth(for attributeValue: Any?) -> Int {
+        guard let attributeValue else { return 0 }
+        if let str = attributeValue as? String {
+            let parts = str.split(separator: ",").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            return max(1, parts.count)
+        }
+        if let num = attributeValue as? NSNumber {
+            return max(1, num.intValue)
+        }
+        return 1
+    }
+
+    nonisolated private static func prefixBlockquote(_ line: String, depth: Int) -> String {
+        guard depth > 0 else { return line }
+        let prefix = String(repeating: "> ", count: depth)
+        return line.isEmpty ? prefix.trimmingCharacters(in: .whitespaces) : "\(prefix)\(line)"
+    }
+
+    nonisolated static func serializeAttributedSelection(
+        _ attributedString: NSAttributedString,
+        range: NSRange,
+        headingLevel: Int? = nil,
+        codeBlockLanguage: String? = nil
+    ) -> String {
+        let fullLen = attributedString.length
+        guard fullLen > 0,
+              range.location != NSNotFound,
+              range.length > 0,
+              range.location < fullLen else {
+            return ""
+        }
+        let clampedLen = min(range.length, fullLen - range.location)
+        let safeRange = NSRange(location: range.location, length: clampedLen)
+        let nsFull = attributedString.string as NSString
+
+        if let codeBlockLanguage {
+            let picked = AlmaMarkdownSelectionCoordinator.safeUTF16Substring(in: nsFull, range: safeRange)
+            guard !picked.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+            let fullLineRange = nsFull.lineRange(for: safeRange)
+            let beforeStart = safeRange.location == 0
+                || nsFull.character(at: safeRange.location - 1) == 0x0A
+                || nsFull.character(at: safeRange.location - 1) == 0x0D
+            let selEnd = NSMaxRange(safeRange)
+            let afterEnd = selEnd >= fullLen
+                || nsFull.character(at: selEnd) == 0x0A
+                || nsFull.character(at: selEnd) == 0x0D
+            let isWholeOrMultiline = picked.contains("\n")
+                || picked.contains("\r")
+                || (beforeStart && afterEnd)
+                || (safeRange.location == 0 && selEnd == fullLen)
+                || (safeRange == fullLineRange)
+            return isWholeOrMultiline
+                ? makeFence(picked, language: codeBlockLanguage)
+                : makeInlineCode(picked)
+        }
+
+        let selEnd = NSMaxRange(safeRange)
+        let spansMultipleLines = AlmaMarkdownSelectionCoordinator.safeUTF16Substring(in: nsFull, range: safeRange).contains("\n")
+        var outputLines: [String] = []
+        var cursor = safeRange.location
+
+        while cursor < selEnd {
+            let lineRange = nsFull.lineRange(for: NSRange(location: cursor, length: 0))
+            let lineEnd = NSMaxRange(lineRange)
+            var contentEnd = lineEnd
+            if contentEnd > lineRange.location, nsFull.character(at: contentEnd - 1) == 0x0A {
+                contentEnd -= 1
+            }
+            if contentEnd > lineRange.location, nsFull.character(at: contentEnd - 1) == 0x0D {
+                contentEnd -= 1
+            }
+            let segStart = max(cursor, lineRange.location)
+            let segEnd = min(selEnd, contentEnd)
+            let segRange = NSRange(location: segStart, length: max(0, segEnd - segStart))
+            let inspectIndex = segRange.length > 0 ? segRange.location : (segStart < min(selEnd, lineEnd) ? segStart : NSNotFound)
+            let bqDepth = inspectIndex != NSNotFound
+                ? blockquoteDepth(for: attributedString.attribute(.almaBlockquoteStripe, at: inspectIndex, effectiveRange: nil))
+                : 0
+            let isThematicRule = inspectIndex != NSNotFound
+                && attributedString.attribute(.almaThematicRule, at: inspectIndex, effectiveRange: nil) != nil
+
+            if isThematicRule {
+                outputLines.append(prefixBlockquote("---", depth: bqDepth))
+                cursor = max(cursor + 1, lineEnd)
+                continue
+            }
+
+            if segRange.length == 0 {
+                if !outputLines.isEmpty {
+                    outputLines.append(prefixBlockquote("", depth: bqDepth))
+                }
+                cursor = max(cursor + 1, lineEnd)
+                continue
+            }
+
+            let attrHeadingLevel = (attributedString.attribute(.almaHeadingLevel, at: segRange.location, effectiveRange: nil) as? NSNumber)?.intValue
+            let effectiveHeadingLevel = attrHeadingLevel ?? headingLevel
+            let atLineStart = (segStart == lineRange.location)
+            let fullLinePlain = AlmaMarkdownSelectionCoordinator.safeUTF16Substring(
+                in: nsFull,
+                range: NSRange(location: lineRange.location, length: max(0, contentEnd - lineRange.location))
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            let segPlain = AlmaMarkdownSelectionCoordinator.safeUTF16Substring(in: nsFull, range: segRange)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let applyHeadingPrefix = (effectiveHeadingLevel != nil) && (atLineStart || segPlain == fullLinePlain)
+            let suppressHeadingBold = (effectiveHeadingLevel != nil)
+
+            var mergedRuns: [SemanticRun] = []
+            attributedString.enumerateAttributes(in: segRange, options: []) { attrs, runRange, _ in
+                let rawRun = AlmaMarkdownSelectionCoordinator.safeUTF16Substring(in: nsFull, range: runRange)
+                guard !rawRun.isEmpty else { return }
+
+                let isCode = (attrs[.almaInlineCodeSemantic] != nil || attrs[.almaInlineCodeChip] != nil)
+                var isBold = false
+                var isItalic = false
+                if !isCode, let font = attrs[.font] as? NSFont {
+                    let traits = font.fontDescriptor.symbolicTraits
+                    isBold = !suppressHeadingBold && traits.contains(.bold)
+                    isItalic = traits.contains(.italic)
+                }
+                let isStrike = !isCode && (((attrs[.strikethroughStyle] as? NSNumber)?.intValue ?? 0) != 0)
+                let linkHref: String? = {
+                    guard let linkVal = attrs[.link] else { return nil }
+                    let raw: String? = (linkVal as? URL)?.absoluteString ?? (linkVal as? String)
+                    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !trimmed.isEmpty,
+                          !trimmed.lowercased().hasPrefix("javascript:") else {
+                        return nil
+                    }
+                    return trimmed
+                }()
+                let style = SemanticRunStyle(
+                    isCode: isCode,
+                    isBold: isBold,
+                    isItalic: isItalic,
+                    isStrike: isStrike,
+                    linkHref: linkHref
+                )
+                if let last = mergedRuns.last, last.style == style {
+                    mergedRuns[mergedRuns.count - 1].text.append(rawRun)
+                } else {
+                    mergedRuns.append(SemanticRun(text: rawRun, style: style))
+                }
+            }
+
+            var lineMarkdown = ""
+            for run in mergedRuns {
+                var chunk = run.style.isCode ? makeInlineCode(run.text) : run.text
+                if !run.style.isCode {
+                    if run.style.isBold { chunk = wrapInline("**", chunk) }
+                    if run.style.isItalic { chunk = wrapInline("*", chunk) }
+                    if run.style.isStrike { chunk = wrapInline("~~", chunk) }
+                }
+                if let href = run.style.linkHref {
+                    chunk = preservingOuterWhitespace(chunk, open: "[", close: "](\(formatDestination(href)))")
+                }
+                lineMarkdown += chunk
+            }
+
+            lineMarkdown = normalizeBulletMarkers(in: lineMarkdown)
+
+            if applyHeadingPrefix, let level = effectiveHeadingLevel {
+                let clamped = min(6, max(1, level))
+                let trimmed = lineMarkdown.trimmingCharacters(in: .whitespaces)
+                if !trimmed.isEmpty {
+                    lineMarkdown = "\(String(repeating: "#", count: clamped)) \(trimmed)"
+                }
+            }
+
+            if bqDepth > 0 && (atLineStart || spansMultipleLines || segPlain == fullLinePlain) {
+                lineMarkdown = prefixBlockquote(lineMarkdown, depth: bqDepth)
+            }
+
+            outputLines.append(lineMarkdown)
+            cursor = max(cursor + 1, lineEnd)
+        }
+
+        return outputLines.joined(separator: "\n")
+            .replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated private static let bulletMarkerMap: [(prefix: String, replacement: String)] = [
+        ("•\t", "- "), ("• ", "- "),
+        ("◦\t", "- "), ("◦ ", "- "),
+        ("▪\t", "- "), ("▪ ", "- "),
+        ("☑\t", "- [x] "), ("☑ ", "- [x] "),
+        ("☐\t", "- [ ] "), ("☐ ", "- [ ] "),
+    ]
+
+    nonisolated static func normalizeBulletMarkers(in line: String) -> String {
+        let leadingSpaces = String(line.prefix { $0 == " " || $0 == "\t" })
+        let rest = String(line.dropFirst(leadingSpaces.count))
+        for entry in bulletMarkerMap where rest.hasPrefix(entry.prefix) {
+            return "\(leadingSpaces)\(entry.replacement)\(rest.dropFirst(entry.prefix.count))"
+        }
+        // Normalize ordered list markers rendered with a tab (`1.\tItem` -> `1. Item`).
+        var digitEnd = rest.startIndex
+        while digitEnd < rest.endIndex, rest[digitEnd].isASCII && rest[digitEnd].isNumber {
+            digitEnd = rest.index(after: digitEnd)
+        }
+        if digitEnd > rest.startIndex,
+           digitEnd < rest.endIndex,
+           rest[digitEnd] == "." {
+            let afterDot = rest.index(after: digitEnd)
+            if afterDot < rest.endIndex, rest[afterDot] == "\t" {
+                let afterTab = rest.index(after: afterDot)
+                return "\(leadingSpaces)\(rest[..<digitEnd]). \(rest[afterTab...])"
+            }
+        }
+        return line
+    }
+
+    nonisolated static func serializeMarkdownBlocks(_ blocks: [MarkdownBlock]) -> String {
+        blocks.map { serializeMarkdownBlock($0) }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n\n")
+    }
+
+    nonisolated static func serializeMarkdownBlock(_ block: MarkdownBlock) -> String {
+        switch block {
+        case let .heading(level, text):
+            let clamped = min(6, max(1, level))
+            return "\(String(repeating: "#", count: clamped)) \(text)"
+        case let .paragraph(text):
+            return text
+        case let .blockquote(inner):
+            let innerMD = serializeMarkdownBlocks(inner)
+            guard !innerMD.isEmpty else { return "" }
+            return innerMD
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map { $0.isEmpty ? ">" : "> \($0)" }
+                .joined(separator: "\n")
+        case let .list(ordered, startIndex, items):
+            var num = startIndex
+            var lines: [String] = []
+            for item in items {
+                if ordered, let explicit = item.explicitNumber {
+                    num = explicit
+                }
+                lines.append(serializeListItem(item, ordered: ordered, number: num, depth: 0))
+                num += 1
+            }
+            return lines.joined(separator: "\n")
+        case .thematicBreak:
+            return "---"
+        case let .table(headers, alignments, rows):
+            return MarkdownTableView.markdownSource(headers: headers, alignments: alignments, rows: rows)
+        case let .codeBlock(lang, code):
+            return makeFence(code, language: lang)
+        case let .diffBlock(code):
+            return makeFence(code, language: "diff")
+        }
+    }
+
+    nonisolated static func serializeListItem(
+        _ item: MarkdownListItem,
+        ordered: Bool,
+        number: Int,
+        depth: Int
+    ) -> String {
+        let indent = String(repeating: "  ", count: depth)
+        let marker: String
+        if ordered {
+            marker = "\(number). "
+        } else if item.isTask {
+            marker = item.isChecked ? "- [x] " : "- [ ] "
+        } else {
+            marker = "- "
+        }
+        var parts: [String] = []
+        let head = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        parts.append(head.isEmpty ? "\(indent)\(marker)" : "\(indent)\(marker)\(head)")
+        for child in item.children {
+            switch child {
+            case let .list(childOrdered, childStart, childItems):
+                var childNum = childStart
+                for childItem in childItems {
+                    if childOrdered, let explicit = childItem.explicitNumber {
+                        childNum = explicit
+                    }
+                    parts.append(serializeListItem(childItem, ordered: childOrdered, number: childNum, depth: depth + 1))
+                    childNum += 1
+                }
+            default:
+                let childMD = serializeMarkdownBlock(child)
+                if !childMD.isEmpty {
+                    let indented = childMD
+                        .split(separator: "\n", omittingEmptySubsequences: false)
+                        .map { $0.isEmpty ? "" : "\(indent)  \($0)" }
+                        .joined(separator: "\n")
+                    parts.append(indented)
+                }
+            }
+        }
+        return parts.joined(separator: "\n")
     }
 }

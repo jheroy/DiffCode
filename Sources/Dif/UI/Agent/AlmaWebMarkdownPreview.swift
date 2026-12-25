@@ -68,6 +68,13 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         webView.contextMenuItemsProvider = { [weak self] in
             self?.buildContextMenuItems() ?? []
         }
+        webView.hasCopyableMarkdownSelection = { [weak self] in
+            guard let self else { return false }
+            return !self.currentSelectionText.isEmpty
+        }
+        webView.copySelectionAsMarkdownHandler = { [weak self] in
+            self?.webView.copySelectionAsMarkdown()
+        }
         webView.onKeyboardScrollAction = { [weak self] _ in
             self?.viewportPrewarmer.cancel()
         }
@@ -170,7 +177,6 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         if webView.navigationDelegate !== self {
             webView.navigationDelegate = self
         }
-        installScrollProvider()
         installKeyMonitorIfNeeded()
 
         if externalSelectionClearToken != lastAppliedClearToken {
@@ -197,11 +203,15 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         activeViewportWidth = newViewportW
 
         if contentChanged {
+            if !activeDocumentKey.isEmpty, activeDocumentKey != documentKey {
+                viewer.clearMarkdownCopyAsMarkdown(forKey: activeDocumentKey)
+            }
             activeDocumentKey = documentKey
             activeMarkdown = markdown
             activeRepoRootPath = repoRootPath
             activeDocumentFilePath = documentFilePath
             activeNote = note
+            installScrollProvider()
 
             if let target = viewer.consumeMarkdownPreviewRestoreTarget(forKey: documentKey) {
                 pendingRestoreTarget = target
@@ -209,6 +219,8 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
             reloadDocumentAsync()
             return
         }
+
+        installScrollProvider()
 
         if themeChanged || widthChanged {
             pushLiveThemeAndPaddingUpdate()
@@ -314,8 +326,17 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         box.prepareForShow = { [weak self] in
             self?.prepareForShow()
         }
-        if let viewer, viewer.loadedMarkdownDocumentKey == activeDocumentKey, !activeDocumentKey.isEmpty {
+        let copyHandler: (@escaping @MainActor (Bool) -> Void) -> Void = { [weak self] completion in
+            guard let self else {
+                completion(false)
+                return
+            }
+            self.webView.copySelectionAsMarkdown(completion: completion)
+        }
+        box.copySelectionAsMarkdown = copyHandler
+        if let viewer, !activeDocumentKey.isEmpty, viewer.loadedMarkdownDocumentKey == activeDocumentKey {
             viewer.activeMarkdownScrollProvider = box.capture
+            viewer.activeMarkdownCopyAsMarkdown = (activeDocumentKey, copyHandler)
         }
     }
 
@@ -344,11 +365,15 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         onExternalSelectionChanged(nil)
         if !activeDocumentKey.isEmpty {
             viewer?.recordMarkdownPreviewScroll(captureCurrentScrollState(), forKey: activeDocumentKey)
+            viewer?.clearMarkdownCopyAsMarkdown(forKey: activeDocumentKey)
         }
     }
 
     func dismantle() {
         prepareForHide()
+        if !activeDocumentKey.isEmpty {
+            viewer?.clearMarkdownCopyAsMarkdown(forKey: activeDocumentKey)
+        }
         renderGeneration &+= 1
         renderTask?.cancel()
         renderTask = nil
@@ -367,6 +392,7 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
         scrollProviderBox?.restore = nil
         scrollProviderBox?.prepareForHide = nil
         scrollProviderBox?.prepareForShow = nil
+        scrollProviderBox?.copySelectionAsMarkdown = nil
         scrollProviderBox = nil
         externalAnchorBox = nil
         viewer = nil
@@ -838,6 +864,11 @@ final class AlmaWebMarkdownPreviewController: NSObject, WKNavigationDelegate, WK
             }
             document.addEventListener('selectionchange', function(){
                 clearTimeout(selTimer);
+                const sel = window.getSelection();
+                if (!sel || sel.isCollapsed || !sel.rangeCount) {
+                    post({ type: 'selection', text: '' });
+                    return;
+                }
                 selTimer = setTimeout(emitSelection, 45);
             });
 

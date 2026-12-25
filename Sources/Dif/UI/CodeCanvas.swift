@@ -52,6 +52,7 @@ struct ViewerSelectionOverlay: Equatable, Sendable {
     var lineRange: ClosedRange<Int>
     var pane: Side
     var anchorRect: CGRect
+    var isMarkdownPreview: Bool = false
 }
 
 @MainActor

@@ -983,6 +983,14 @@ private struct ViewerSelectionOverlayHost: View {
                         )
                         quickAskQuestion = ""
                         quickAskDraftTarget = nil
+                    },
+                    onCopyAsMarkdown: { completion in
+                        if let entry = viewer.activeMarkdownCopyAsMarkdown,
+                           entry.documentKey == viewer.loadedMarkdownDocumentKey {
+                            entry.handler(completion)
+                        } else {
+                            completion(false)
+                        }
                     }
                 )
             }
@@ -997,6 +1005,7 @@ final class MarkdownPreviewScrollProviderBox {
     var restore: ((ViewerModel.MarkdownPreviewScrollState) -> Void)?
     var prepareForHide: (() -> Void)?
     var prepareForShow: (() -> Void)?
+    var copySelectionAsMarkdown: ((@escaping @MainActor (Bool) -> Void) -> Void)?
 }
 
 /// Observable token relay so a pooled `NSHostingView` can clear text selections without being torn down.
@@ -1403,6 +1412,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             if coordinator.viewer?.loadedMarkdownDocumentKey == active.documentKey {
                 coordinator.viewer?.activeMarkdownScrollProvider = nil
             }
+            coordinator.viewer?.clearMarkdownCopyAsMarkdown(forKey: active.documentKey)
         }
         if let viewer = coordinator.viewer {
             let pool = MarkdownPreviewHostPool.pool(for: viewer)
@@ -1421,6 +1431,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
         if let captured = outgoing.scrollProviderBox.capture?() {
             viewer.recordMarkdownPreviewScroll(captured.state, forKey: captured.documentKey)
         }
+        viewer.clearMarkdownCopyAsMarkdown(forKey: outgoing.documentKey)
         outgoing.scrollProviderBox.prepareForHide?()
         outgoing.clearRelay.clearToken += 1
         outgoing.hostingView.isHidden = true
@@ -1439,6 +1450,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
                 }
                 coordinator.activeEntry = nil
             }
+            viewer.activeMarkdownCopyAsMarkdown = nil
             pool.setActiveDocumentKey(nil)
             pool.trimHiddenEntries(excludingKey: nil)
             return
@@ -1457,6 +1469,9 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             updateCallbacks(on: current.callbackBox)
             if let capture = current.scrollProviderBox.capture {
                 viewer.activeMarkdownScrollProvider = capture
+            }
+            if let copyMd = current.scrollProviderBox.copySelectionAsMarkdown {
+                viewer.activeMarkdownCopyAsMarkdown = (current.documentKey, copyMd)
             }
             reveal(current.hostingView, in: container)
             current.scrollProviderBox.prepareForShow?()
@@ -1480,6 +1495,9 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             let target = viewer.consumeMarkdownPreviewRestoreTarget(forKey: documentKey)
             if let capture = cached.scrollProviderBox.capture {
                 viewer.activeMarkdownScrollProvider = capture
+            }
+            if let copyMd = cached.scrollProviderBox.copySelectionAsMarkdown {
+                viewer.activeMarkdownCopyAsMarkdown = (cached.documentKey, copyMd)
             }
             reveal(cached.hostingView, in: container)
             cached.scrollProviderBox.prepareForShow?()
@@ -1629,7 +1647,8 @@ private struct MarkdownFilePreviewView: View {
             text: text,
             lineRange: range,
             pane: .right,
-            anchorRect: anchorRect
+            anchorRect: anchorRect,
+            isMarkdownPreview: true
         )
     }
 
@@ -2505,6 +2524,7 @@ private struct SelectionQuickAskOverlay: View {
     let runtimeMode: RuntimeMode
     let onAskInNewThread: (ViewerSelectionOverlay, String) -> Void
     let onQuoteToCurrentThread: (ViewerSelectionOverlay) -> Void
+    var onCopyAsMarkdown: ((@escaping @MainActor (Bool) -> Void) -> Void)? = nil
 
     private static let bubbleArrowHeight: CGFloat = 8
 
@@ -2516,6 +2536,7 @@ private struct SelectionQuickAskOverlay: View {
     @State private var editorHeight: CGFloat = AlmaMultilineAnnotationEditor.defaultHeight(forLines: 3, fontSize: 12.5)
     @State private var isEditorFocused: Bool = false
     @State private var focusToken: Int = 1
+    @State private var measuredPillSize: CGSize = CGSize(width: UI.s(210), height: UI.s(30))
 
     private var activeTarget: ViewerSelectionOverlay? {
         draftTarget ?? selection
@@ -2603,9 +2624,9 @@ private struct SelectionQuickAskOverlay: View {
                             .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
                 } else {
-                    let pillEstWidth = UI.s(170)
-                    let pillHeight = UI.s(30)
-                    let x = min(max(12, target.anchorRect.minX), max(12, proxy.size.width - pillEstWidth - 12))
+                    let pillWidth = max(measuredPillSize.width, target.isMarkdownPreview ? UI.s(210) : UI.s(170))
+                    let pillHeight = max(measuredPillSize.height, UI.s(30))
+                    let x = min(max(12, target.anchorRect.minX), max(12, proxy.size.width - pillWidth - 12))
                     let below = target.anchorRect.maxY + 6
                     let above = target.anchorRect.minY - pillHeight - 6
                     let y = (below + pillHeight <= proxy.size.height - 8)
@@ -2613,6 +2634,18 @@ private struct SelectionQuickAskOverlay: View {
                         : max(8, above)
 
                     floatingPill(for: target)
+                        .background(
+                            GeometryReader { pillProxy in
+                                Color.clear
+                                    .onChange(of: pillProxy.size, initial: true) { _, newSize in
+                                        if newSize.width > 1,
+                                           (abs(measuredPillSize.width - newSize.width) > 0.5
+                                            || abs(measuredPillSize.height - newSize.height) > 0.5) {
+                                            measuredPillSize = newSize
+                                        }
+                                    }
+                            }
+                        )
                         .offset(x: x, y: y)
                         .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topLeading)))
                 }
@@ -2659,6 +2692,18 @@ private struct SelectionQuickAskOverlay: View {
             }
             .buttonStyle(.plain)
             .help(L("Insert selection into current Agent thread", "插入到当前会话输入框"))
+
+            if target.isMarkdownPreview, let onCopyAsMarkdown {
+                Rectangle()
+                    .fill(Color.difHairline)
+                    .frame(width: 1, height: 14)
+
+                AlmaCopyAsMarkdownPillButton(
+                    resetID: target,
+                    verticalPadding: 5,
+                    onCopy: onCopyAsMarkdown
+                )
+            }
         }
         .glassCapsule()
         .background(AlmaExternalSelectionPillHostBridge().allowsHitTesting(false))

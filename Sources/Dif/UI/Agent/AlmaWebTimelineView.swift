@@ -1959,39 +1959,12 @@ enum AlmaWebTimelineHTMLBuilder {
             $0.decision == .denyOnce || $0.decision == .denyAlways
         }
 
-        let summaryText: String = {
-            let toolCount = toolEntries.count
-            let permissionCount = permissionSteps.count
-            if thinkingCount == 0 && permissionCount == 0 && toolCount == 1, let single = toolEntries.first {
-                return AlmaPathFormatter.shortenPaths(in: single.displayTitle, repoRootPath: repoRootPath)
-            }
-            var parts: [String] = []
-            if thinkingCount > 0 {
-                if totalThinkingSeconds >= 0.5 {
-                    let sec = Int(totalThinkingSeconds.rounded())
-                    parts.append(L("Thought \(sec)s", "思考了 \(sec)s"))
-                } else if toolCount == 0 && permissionCount == 0 {
-                    parts.append(L("Thought \(thinkingCount) steps", "思考了 \(thinkingCount) 段"))
-                } else {
-                    parts.append(L("Thought", "思考"))
-                }
-            }
-            if toolCount > 0 {
-                let toolPhrase = toolCount == 1 ? L("1 tool", "1 个工具") : L("\(toolCount) tools", "\(toolCount) 个工具")
-                if permissionCount == 0 {
-                    parts.append(L("Used \(toolPhrase)", "用了 \(toolPhrase)"))
-                } else {
-                    parts.append(L(toolPhrase, "用了 \(toolPhrase)"))
-                }
-            }
-            if permissionCount > 0 {
-                let permPhrase = permissionCount == 1
-                    ? L("1 approval", "1 项权限")
-                    : L("\(permissionCount) approvals", "\(permissionCount) 项权限")
-                parts.append(permPhrase)
-            }
-            return parts.joined(separator: " · ")
-        }()
+        let summaryText = AlmaActivitySummaryFormatter.summaryText(
+            thinkingCount: thinkingCount,
+            toolEntries: toolEntries,
+            permissionCount: permissionSteps.count,
+            repoRootPath: repoRootPath
+        )
 
         let badgeSteps = Array(steps.prefix(7))
         var badgesHTML = ""
@@ -2003,7 +1976,10 @@ enum AlmaWebTimelineHTMLBuilder {
         let overflowHTML = steps.count > badgeSteps.count
             ? "<span class=\"tl-p-overflow\">+\(steps.count - badgeSteps.count)</span>"
             : ""
-        let durHTML = totalToolDurationMs.map { "<span class=\"tl-p-dur\">\(esc(formatDurationMs($0)))</span>" } ?? ""
+        let durHTML = renderPanelActivityDurationHTML(
+            thinkingSeconds: totalThinkingSeconds,
+            toolDurationMs: totalToolDurationMs ?? 0
+        )
         let failHTML = hasFailure
             ? "<span class=\"tl-p-err-icon\">\(sfIcon("exclamationmark.circle.fill", size: 11.5))</span>"
             : ""
@@ -2067,6 +2043,60 @@ enum AlmaWebTimelineHTMLBuilder {
                 </div>
             </div>
         </div>
+        """
+    }
+
+    @MainActor
+    static func renderPanelActivityDurationHTML(
+        thinkingSeconds: TimeInterval,
+        toolDurationMs: Int
+    ) -> String {
+        guard let breakdown = AlmaActivityDurationBreakdown(
+            thinkingSeconds: thinkingSeconds,
+            toolDurationMs: toolDurationMs
+        ) else {
+            return ""
+        }
+
+        let posix = Locale(identifier: "en_US_POSIX")
+        let singleCls = breakdown.hasBoth ? "" : " single"
+        var thinkIconHTML = ""
+        var toolIconHTML = ""
+        var pillSegsHTML = ""
+        var miniSegsHTML = ""
+        var attrs: [String] = []
+
+        if breakdown.hasThinking {
+            let flex = String(format: "%.2f", locale: posix, breakdown.thinkBarPercent)
+            thinkIconHTML = "<span class=\"tl-p-time-icon think\">\(sfIcon("brain", size: 10.5, weight: "semibold"))</span>"
+            pillSegsHTML += "<span class=\"tl-p-time-seg think\" style=\"flex:\(flex) 1 0%\">\(esc(breakdown.capsuleThinkLabel))</span>"
+            miniSegsHTML += "<span class=\"tl-p-time-mini-seg think\" style=\"flex:\(flex) 1 0%\"></span>"
+            attrs.append("data-tt-think-label=\"\(esc(L("Thinking", "思考时间")))\"")
+            attrs.append("data-tt-think-val=\"\(esc(breakdown.thinkingText))\"")
+            attrs.append("data-tt-think-pct=\"\(esc(breakdown.thinkPercentText))\"")
+        }
+        if breakdown.hasTool {
+            let flex = String(format: "%.2f", locale: posix, breakdown.toolBarPercent)
+            toolIconHTML = "<span class=\"tl-p-time-icon tool\">\(sfIcon("wrench.and.screwdriver", size: 10, weight: "semibold"))</span>"
+            pillSegsHTML += "<span class=\"tl-p-time-seg tool\" style=\"flex:\(flex) 1 0%\">\(esc(breakdown.capsuleToolLabel))</span>"
+            miniSegsHTML += "<span class=\"tl-p-time-mini-seg tool\" style=\"flex:\(flex) 1 0%\"></span>"
+            attrs.append("data-tt-tool-label=\"\(esc(L("Tools", "工具时间")))\"")
+            attrs.append("data-tt-tool-val=\"\(esc(breakdown.toolText))\"")
+            attrs.append("data-tt-tool-pct=\"\(esc(breakdown.toolPercentText))\"")
+        }
+        attrs.append("data-tt-total-label=\"\(esc(L("Total", "总耗时")))\"")
+        attrs.append("data-tt-total-val=\"\(esc(breakdown.totalText))\"")
+
+        return """
+        <span class="tl-p-time-host" \(attrs.joined(separator: " "))>
+            <span class="tl-p-time-bar-group">
+                \(thinkIconHTML)
+                <span class="tl-p-time-pill\(singleCls)">\(pillSegsHTML)</span>
+                <span class="tl-p-time-mini\(singleCls)">\(miniSegsHTML)</span>
+                \(toolIconHTML)
+            </span>
+            <span class="tl-p-dur tl-p-dur-total">\(esc(breakdown.totalText))</span>
+        </span>
         """
     }
 
@@ -3130,6 +3160,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         selectionCoordinator.documentHostView = webView
         selectionCoordinator.onExternalAnnotationStateChanged = { [weak self] active in
             self?.setCitationHighlight(active: active)
+        }
+        webView.hasCopyableMarkdownSelection = { [weak self] in
+            guard let self else { return false }
+            return !self.currentSelectionText.isEmpty || !self.selectionCoordinator.selectedText.isEmpty
+        }
+        webView.copySelectionAsMarkdownHandler = { [weak self] in
+            self?.webView.copySelectionAsMarkdown()
         }
     }
 
@@ -4476,7 +4513,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             localRect: localRect,
             from: webView,
             prefix: prefix,
-            suffix: suffix
+            suffix: suffix,
+            onCopyAsMarkdown: { [weak self] completion in
+                guard let self else {
+                    completion(false)
+                    return
+                }
+                self.webView.copySelectionAsMarkdown(completion: completion)
+            }
         ) { [weak self] in
             self?.webView.evaluateJavaScript("window.getSelection && window.getSelection().removeAllRanges();", completionHandler: nil)
         }
@@ -6770,6 +6814,165 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             white-space: nowrap;
             flex: 0 0 auto;
         }
+        .tl-p-dur-total {
+            color: var(--dif-text2);
+            font-weight: 550;
+        }
+        .tl-p-time-host,
+        .tl-p-time-bar-group,
+        .tl-p-time-icon {
+            display: inline-flex;
+            align-items: center;
+            flex: 0 0 auto;
+        }
+        .tl-p-time-host { gap: 7px; }
+        .tl-p-time-bar-group { gap: 4.5px; }
+        .tl-p-time-icon {
+            justify-content: center;
+            opacity: 0.92;
+        }
+        .tl-p-time-icon.think { color: var(--dif-accent); }
+        .tl-p-time-icon.tool { color: var(--dif-added); }
+        .tl-p-time-pill {
+            width: 132px;
+            height: 17px;
+            border-radius: 5.5px;
+            overflow: hidden;
+            display: inline-flex;
+            background: color-mix(in srgb, var(--dif-text) 6%, transparent);
+            border: 0.7px solid var(--dif-glass-border);
+            font-family: var(--md-code-font);
+            font-size: 9.5px;
+            font-weight: 600;
+            line-height: 1;
+            flex: 0 0 auto;
+        }
+        .tl-p-time-seg {
+            height: 100%;
+            min-width: 6px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            white-space: nowrap;
+            padding: 0 2px;
+        }
+        .tl-p-time-seg.think {
+            background: color-mix(in srgb, var(--dif-accent) 22%, transparent);
+            color: color-mix(in srgb, var(--dif-accent) 88%, var(--dif-text));
+            border-right: 1px solid color-mix(in srgb, var(--dif-panel) 55%, transparent);
+        }
+        .tl-p-time-pill.single .tl-p-time-seg.think {
+            border-right: none;
+        }
+        .tl-p-time-seg.tool {
+            background: color-mix(in srgb, var(--dif-added) 22%, transparent);
+            color: color-mix(in srgb, var(--dif-added) 88%, var(--dif-text));
+        }
+        .tl-p-time-mini {
+            display: none;
+            width: 44px;
+            height: 5.5px;
+            border-radius: 999px;
+            overflow: hidden;
+            background: color-mix(in srgb, var(--dif-text) 8%, transparent);
+            gap: 1.5px;
+            flex: 0 0 auto;
+        }
+        .tl-p-time-mini-seg {
+            height: 100%;
+            min-width: 4px;
+        }
+        .tl-p-time-mini-seg.think {
+            background: var(--dif-accent);
+            border-radius: 999px 0 0 999px;
+        }
+        .tl-p-time-mini-seg.tool {
+            background: var(--dif-added);
+            border-radius: 0 999px 999px 0;
+        }
+        .tl-p-time-mini.single .tl-p-time-mini-seg {
+            border-radius: 999px;
+        }
+        @media (max-width: 520px) {
+            .tl-p-time-pill { display: none; }
+            .tl-p-time-mini { display: inline-flex; }
+        }
+        .tl-time-tooltip {
+            position: fixed;
+            top: 0;
+            left: 0;
+            z-index: 9999;
+            min-width: 184px;
+            padding: 8px 10px;
+            border-radius: 8px;
+            background: var(--dif-elevated);
+            border: 0.75px solid var(--dif-border);
+            box-shadow: 0 10px 26px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.16);
+            color: var(--dif-text);
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            font-size: 11px;
+            line-height: 1.45;
+            pointer-events: none;
+            opacity: 0;
+            visibility: hidden;
+            transform: translateY(3px);
+            transition: opacity 0.13s ease, transform 0.13s ease, visibility 0.13s ease;
+            white-space: nowrap;
+        }
+        @media (prefers-color-scheme: light) {
+            .tl-time-tooltip {
+                box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.08);
+            }
+        }
+        .tl-time-tooltip.visible {
+            opacity: 1;
+            visibility: visible;
+            transform: translateY(0);
+        }
+        .tl-time-tooltip.below {
+            transform: translateY(-3px);
+        }
+        .tl-time-tooltip.below.visible {
+            transform: translateY(0);
+        }
+        .tl-tt-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+        }
+        .tl-tt-row + .tl-tt-row { margin-top: 3px; }
+        .tl-tt-label {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            color: var(--dif-text2);
+        }
+        .tl-tt-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 999px;
+            display: inline-block;
+            flex: 0 0 auto;
+        }
+        .tl-tt-dot.think { background: var(--dif-accent); }
+        .tl-tt-dot.tool { background: var(--dif-added); }
+        .tl-tt-val {
+            font-family: var(--md-code-font);
+            font-weight: 550;
+            color: var(--dif-text);
+        }
+        .tl-tt-pct {
+            color: var(--dif-text3);
+            font-weight: 400;
+            margin-left: 5px;
+        }
+        .tl-tt-divider {
+            height: 1px;
+            background: var(--dif-hairline);
+            margin: 5px 0;
+        }
         .tl-p-chevron {
             color: var(--dif-text3);
             flex: 0 0 auto;
@@ -7230,6 +7433,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             <div id="dif-tl-bottom-spacer"></div>
             <div id="dif-tl-collapse-floor"></div>
         </div>
+        <div id="dif-time-tooltip" class="tl-time-tooltip" role="tooltip" aria-hidden="true"></div>
         <script>\(AlmaWebCopyMenuHelper.sharedMarkdownActionHelpersJS)</script>
         <script>
         (function(){
@@ -7253,6 +7457,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             let lastPostedContextTurnID = null;
             let initialPlacementGen = 0;
             let userDetached = false;
+            let hideActivityTimeTooltip = function() {};
+            let syncActivityTimeTooltipAfterPatch = function() {};
             let lastScrollTop = 0;
             let programmaticScrollUntil = 0;
             let metricsRaf = 0;
@@ -10056,6 +10262,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         }
                     }
                     if (patch.threadChanged) {
+                        hideActivityTimeTooltip();
                         if (window.__difCancelSmoothScroll) window.__difCancelSmoothScroll();
                         if (collapseSpringRaf) { cancelAnimationFrame(collapseSpringRaf); collapseSpringRaf = 0; }
                         activeCollapseSprings.clear();
@@ -10076,6 +10283,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         savedSelectionRange = null;
                         savedSelectionRects = [];
                     } else if (isFullResync) {
+                        hideActivityTimeTooltip();
                         if (window.__difCancelSmoothScroll) window.__difCancelSmoothScroll();
                         if (collapseSpringRaf) { cancelAnimationFrame(collapseSpringRaf); collapseSpringRaf = 0; }
                         activeCollapseSprings.clear();
@@ -11013,6 +11221,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     syncThinkRevealEngine(!!(patch.threadChanged || patch.initialPlacement));
                     syncOrbEngine(!!patch.themeCSS);
                     syncRunningTimerEngine();
+                    syncActivityTimeTooltipAfterPatch();
                     syncContentClipForPinnedBar();
                     if (isCitationAnnotating) renderCitationHighlightRects();
                     if (activeJumpCiteRange) renderJumpCitationHighlightRects();
@@ -11192,6 +11401,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             }
             document.addEventListener('selectionchange', function(){
                 clearTimeout(selTimer);
+                if (isCitationAnnotating) return;
+                const sel = window.getSelection();
+                if (!sel || sel.isCollapsed || !sel.rangeCount) {
+                    savedSelectionRange = null;
+                    savedSelectionRects = [];
+                    post({ type: 'selection', text: '' });
+                    return;
+                }
                 selTimer = setTimeout(emitSelection, 45);
             });
 
@@ -11876,6 +12093,135 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             });
             window.addEventListener('focus', function(){ if (!isTimelineSuspended()) syncOrbEngine(); });
             window.addEventListener('pageshow', function(){ if (!isTimelineSuspended()) syncOrbEngine(); });
+
+            // Activity Duration Breakdown Floating Tooltip
+            (function initActivityTimeTooltip() {
+                const tipEl = document.getElementById('dif-time-tooltip');
+                if (!tipEl) return;
+                let activeHost = null;
+
+                function makeRow(dotClass, labelText, valueText, pctText) {
+                    const row = document.createElement('div');
+                    row.className = 'tl-tt-row';
+                    const lbl = document.createElement('span');
+                    lbl.className = 'tl-tt-label';
+                    if (dotClass) {
+                        const dot = document.createElement('span');
+                        dot.className = 'tl-tt-dot ' + dotClass;
+                        lbl.appendChild(dot);
+                    }
+                    lbl.appendChild(document.createTextNode(labelText || ''));
+                    const val = document.createElement('span');
+                    val.className = 'tl-tt-val';
+                    val.appendChild(document.createTextNode(valueText || ''));
+                    if (pctText) {
+                        const pct = document.createElement('span');
+                        pct.className = 'tl-tt-pct';
+                        pct.textContent = pctText;
+                        val.appendChild(pct);
+                    }
+                    row.appendChild(lbl);
+                    row.appendChild(val);
+                    return row;
+                }
+
+                function hideTooltip() {
+                    activeHost = null;
+                    tipEl.classList.remove('visible', 'below');
+                    tipEl.setAttribute('aria-hidden', 'true');
+                }
+
+                hideActivityTimeTooltip = hideTooltip;
+                syncActivityTimeTooltipAfterPatch = function() {
+                    if (activeHost && !activeHost.isConnected) hideTooltip();
+                };
+
+                function showTooltipFor(host) {
+                    if (!host || !host.isConnected) {
+                        hideTooltip();
+                        return;
+                    }
+                    activeHost = host;
+                    tipEl.classList.remove('visible', 'below');
+                    tipEl.textContent = '';
+
+                    const thinkVal = host.getAttribute('data-tt-think-val');
+                    if (thinkVal) {
+                        tipEl.appendChild(makeRow(
+                            'think',
+                            host.getAttribute('data-tt-think-label'),
+                            thinkVal,
+                            host.getAttribute('data-tt-think-pct')
+                        ));
+                    }
+                    const toolVal = host.getAttribute('data-tt-tool-val');
+                    if (toolVal) {
+                        tipEl.appendChild(makeRow(
+                            'tool',
+                            host.getAttribute('data-tt-tool-label'),
+                            toolVal,
+                            host.getAttribute('data-tt-tool-pct')
+                        ));
+                    }
+                    const div = document.createElement('div');
+                    div.className = 'tl-tt-divider';
+                    tipEl.appendChild(div);
+                    tipEl.appendChild(makeRow(
+                        '',
+                        host.getAttribute('data-tt-total-label'),
+                        host.getAttribute('data-tt-total-val'),
+                        ''
+                    ));
+
+                    tipEl.style.left = '-9999px';
+                    tipEl.style.top = '-9999px';
+                    tipEl.setAttribute('aria-hidden', 'false');
+
+                    const hostRect = host.getBoundingClientRect();
+                    const tipRect = tipEl.getBoundingClientRect();
+                    const gap = 8;
+                    const pad = 8;
+                    let left = hostRect.right - tipRect.width;
+                    if (left < pad) left = pad;
+                    if (left + tipRect.width > window.innerWidth - pad) {
+                        left = Math.max(pad, window.innerWidth - pad - tipRect.width);
+                    }
+                    let top = hostRect.top - tipRect.height - gap;
+                    let below = false;
+                    if (top < pad) {
+                        top = hostRect.bottom + gap;
+                        below = true;
+                    }
+                    tipEl.style.left = Math.round(left) + 'px';
+                    tipEl.style.top = Math.round(top) + 'px';
+                    tipEl.classList.toggle('below', below);
+                    tipEl.classList.add('visible');
+                }
+
+                document.addEventListener('pointerover', function(e) {
+                    const host = e.target && e.target.closest ? e.target.closest('.tl-p-time-host') : null;
+                    if (!host || host === activeHost) return;
+                    showTooltipFor(host);
+                });
+                document.addEventListener('pointerout', function(e) {
+                    if (!activeHost) return;
+                    if (!activeHost.isConnected) {
+                        hideTooltip();
+                        return;
+                    }
+                    const toEl = e.relatedTarget;
+                    if (toEl && activeHost.contains(toEl)) return;
+                    const leavingHost = e.target && e.target.closest ? e.target.closest('.tl-p-time-host') : null;
+                    if (leavingHost === activeHost) hideTooltip();
+                });
+                document.documentElement.addEventListener('pointerleave', hideTooltip);
+                document.documentElement.addEventListener('mouseleave', hideTooltip);
+                window.addEventListener('scroll', hideTooltip, { passive: true, capture: true });
+                window.addEventListener('resize', hideTooltip, { passive: true });
+                window.addEventListener('blur', hideTooltip);
+                document.addEventListener('click', hideTooltip, true);
+            })();
+
             syncOrbEngine();
             syncRunningTimerEngine();
         })();
@@ -11883,6 +12229,131 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         </body>
         </html>
         """
+    }
+}
+
+// MARK: - Activity Summary & Unified Duration Breakdown
+
+struct AlmaActivityDurationBreakdown: Equatable, Sendable {
+    private static let maxSafeMs = Int.max / 2
+
+    let thinkingMs: Int
+    let toolMs: Int
+
+    init?(thinkingSeconds: TimeInterval, toolDurationMs: Int) {
+        let clampedThinkMs: Int
+        if thinkingSeconds.isFinite && thinkingSeconds > 0 {
+            let scaled = (thinkingSeconds * 1000.0).rounded()
+            clampedThinkMs = scaled >= Double(Self.maxSafeMs) ? Self.maxSafeMs : max(0, Int(scaled))
+        } else {
+            clampedThinkMs = 0
+        }
+        let clampedToolMs = min(Self.maxSafeMs, max(0, toolDurationMs))
+        guard clampedThinkMs + clampedToolMs > 0 else { return nil }
+        self.thinkingMs = clampedThinkMs
+        self.toolMs = clampedToolMs
+    }
+
+    var hasThinking: Bool { thinkingMs > 0 }
+    var hasTool: Bool { toolMs > 0 }
+    var hasBoth: Bool { hasThinking && hasTool }
+
+    var thinkingText: String { Self.formatUnifiedDuration(ms: thinkingMs) }
+    var toolText: String { Self.formatUnifiedDuration(ms: toolMs) }
+    var totalText: String { Self.formatUnifiedDuration(ms: thinkingMs + toolMs) }
+
+    private var rawThinkPercent: Double {
+        Double(thinkingMs) / Double(thinkingMs + toolMs) * 100.0
+    }
+
+    private var percentTexts: (think: String, tool: String) {
+        guard hasBoth else {
+            return hasThinking ? ("100%", "0%") : ("0%", "100%")
+        }
+        let rawThink = rawThinkPercent
+        if 100.0 - rawThink < 1.0 { return (">99%", "<1%") }
+        if rawThink < 1.0 { return ("<1%", ">99%") }
+        let roundedThink = min(99, max(1, Int(rawThink.rounded())))
+        return ("\(roundedThink)%", "\(100 - roundedThink)%")
+    }
+
+    var thinkPercentText: String { percentTexts.think }
+    var toolPercentText: String { percentTexts.tool }
+
+    private var barPercents: (think: Double, tool: Double) {
+        guard hasBoth else {
+            return hasThinking ? (100.0, 0.0) : (0.0, 100.0)
+        }
+        let minVisual = 4.0
+        let rawThink = rawThinkPercent
+        if rawThink < minVisual { return (minVisual, 100.0 - minVisual) }
+        if 100.0 - rawThink < minVisual { return (100.0 - minVisual, minVisual) }
+        return (rawThink, 100.0 - rawThink)
+    }
+
+    var thinkBarPercent: Double { barPercents.think }
+    var toolBarPercent: Double { barPercents.tool }
+
+    var capsuleThinkLabel: String { (hasThinking && thinkBarPercent >= 22.0) ? thinkPercentText : "" }
+    var capsuleToolLabel: String { (hasTool && toolBarPercent >= 22.0) ? toolPercentText : "" }
+
+    static func formatUnifiedDuration(ms: Int) -> String {
+        guard ms > 0 else { return "0s" }
+        if ms < 1000 { return "\(ms)ms" }
+        if ms < 10_000 {
+            let tenths = Int((Double(ms) / 100.0).rounded())
+            if tenths >= 100 { return "10s" }
+            return tenths % 10 == 0 ? "\(tenths / 10)s" : "\(tenths / 10).\(tenths % 10)s"
+        }
+        let totalSeconds = Int((Double(ms) / 1000.0).rounded())
+        if totalSeconds < 60 { return "\(totalSeconds)s" }
+        if totalSeconds < 3600 {
+            let mins = totalSeconds / 60
+            let rem = totalSeconds % 60
+            return rem > 0 ? "\(mins)m \(rem)s" : "\(mins)m"
+        }
+        let totalMinutes = Int((Double(ms) / 60_000.0).rounded())
+        let hours = totalMinutes / 60
+        let remMins = totalMinutes % 60
+        return remMins > 0 ? "\(hours)h \(remMins)m" : "\(hours)h"
+    }
+}
+
+enum AlmaActivitySummaryFormatter {
+    private static func text(_ en: String, _ zh: String, isChinese: Bool?) -> String {
+        if let isChinese { return isChinese ? zh : en }
+        return L(en, zh)
+    }
+
+    static func summaryText(
+        thinkingCount: Int,
+        toolEntries: [AlmaTimelineSegment.ToolCallEntry],
+        permissionCount: Int,
+        repoRootPath: String?,
+        isChinese: Bool? = nil
+    ) -> String {
+        let toolCount = toolEntries.count
+        if thinkingCount == 0 && permissionCount == 0 && toolCount == 1, let single = toolEntries.first {
+            return AlmaPathFormatter.shortenPaths(in: single.displayTitle, repoRootPath: repoRootPath)
+        }
+        let enThought = thinkingCount == 1 ? "1 thought" : "\(thinkingCount) thoughts"
+        let enTool = toolCount == 1 ? "1 tool" : "\(toolCount) tools"
+        if thinkingCount > 0 && toolCount > 0 && permissionCount == 0 {
+            return text("\(enThought) & \(enTool)", "\(thinkingCount) 次思考与 \(toolCount) 个工具", isChinese: isChinese)
+        }
+        var parts: [String] = []
+        if thinkingCount > 0 {
+            parts.append(text(enThought, "\(thinkingCount) 次思考", isChinese: isChinese))
+        }
+        if toolCount > 0 {
+            let usePrefix = thinkingCount == 0 && permissionCount == 0
+            parts.append(text(usePrefix ? "Used \(enTool)" : enTool, usePrefix ? "用了 \(toolCount) 个工具" : "\(toolCount) 个工具", isChinese: isChinese))
+        }
+        if permissionCount > 0 {
+            let enPerm = permissionCount == 1 ? "1 approval" : "\(permissionCount) approvals"
+            parts.append(text(enPerm, "\(permissionCount) 项权限", isChinese: isChinese))
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

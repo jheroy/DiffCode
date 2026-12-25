@@ -657,6 +657,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         edit.addItem(.separator())
         edit.addItem(withTitle: L("Cut", "剪切"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         edit.addItem(withTitle: L("Copy", "复制"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        let copyMarkdown = edit.addItem(
+            withTitle: L("Copy as Markdown", "复制为 Markdown"),
+            action: #selector(AlmaMarkdownCopyActionResponder.copyAsMarkdown(_:)),
+            keyEquivalent: "c"
+        )
+        copyMarkdown.keyEquivalentModifierMask = [.command, .option]
         edit.addItem(withTitle: L("Paste", "粘贴"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: L("Select All", "全选"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         edit.addItem(ClosureMenuItem(L("Expand Selection", "扩大选区"), key: ".", modifiers: .command) { [store] in

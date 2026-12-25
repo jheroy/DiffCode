@@ -2545,4 +2545,222 @@ final class AgentTimelineGroupingTests: XCTestCase {
             3
         )
     }
+
+    func testActivityDurationBreakdownUnifiedFormatAndProportions() {
+        // Screenshot scenario: 374s thinking + 135s tools = 509s (8m 29s)
+        let standard = AlmaActivityDurationBreakdown(thinkingSeconds: 374, toolDurationMs: 135_000)
+        XCTAssertNotNil(standard)
+        XCTAssertEqual(standard?.thinkingText, "6m 14s")
+        XCTAssertEqual(standard?.toolText, "2m 15s")
+        XCTAssertEqual(standard?.totalText, "8m 29s")
+        XCTAssertEqual(standard?.thinkPercentText, "73%")
+        XCTAssertEqual(standard?.toolPercentText, "27%")
+        XCTAssertEqual(standard?.capsuleThinkLabel, "73%")
+        XCTAssertEqual(standard?.capsuleToolLabel, "27%")
+        XCTAssertEqual(standard?.hasBoth, true)
+
+        // Extreme ratio scenario: 29s thinking + 24ms tools
+        let extreme = AlmaActivityDurationBreakdown(thinkingSeconds: 29, toolDurationMs: 24)
+        XCTAssertNotNil(extreme)
+        XCTAssertEqual(extreme?.thinkingText, "29s")
+        XCTAssertEqual(extreme?.toolText, "24ms")
+        XCTAssertEqual(extreme?.totalText, "29s")
+        XCTAssertEqual(extreme?.thinkPercentText, ">99%")
+        XCTAssertEqual(extreme?.toolPercentText, "<1%")
+        XCTAssertEqual(extreme?.thinkBarPercent, 96.0)
+        XCTAssertEqual(extreme?.toolBarPercent, 4.0)
+        XCTAssertEqual(extreme?.capsuleThinkLabel, ">99%")
+        XCTAssertEqual(extreme?.capsuleToolLabel, "")
+
+        // Single-sided & empty cases
+        let onlyThink = AlmaActivityDurationBreakdown(thinkingSeconds: 28, toolDurationMs: 0)
+        XCTAssertEqual(onlyThink?.hasThinking, true)
+        XCTAssertEqual(onlyThink?.hasTool, false)
+        XCTAssertEqual(onlyThink?.thinkPercentText, "100%")
+        XCTAssertEqual(onlyThink?.capsuleThinkLabel, "100%")
+        XCTAssertEqual(onlyThink?.capsuleToolLabel, "")
+
+        let onlyTool = AlmaActivityDurationBreakdown(thinkingSeconds: 0, toolDurationMs: 42_000)
+        XCTAssertEqual(onlyTool?.hasThinking, false)
+        XCTAssertEqual(onlyTool?.hasTool, true)
+        XCTAssertEqual(onlyTool?.toolPercentText, "100%")
+        XCTAssertEqual(onlyTool?.capsuleToolLabel, "100%")
+
+        XCTAssertNil(AlmaActivityDurationBreakdown(thinkingSeconds: 0, toolDurationMs: 0))
+
+        // Invalid & extreme inputs must never crash or overflow
+        XCTAssertNil(AlmaActivityDurationBreakdown(thinkingSeconds: .nan, toolDurationMs: 0))
+        XCTAssertNil(AlmaActivityDurationBreakdown(thinkingSeconds: .infinity, toolDurationMs: 0))
+        XCTAssertNil(AlmaActivityDurationBreakdown(thinkingSeconds: -.infinity, toolDurationMs: -10))
+        XCTAssertNil(AlmaActivityDurationBreakdown(thinkingSeconds: -5, toolDurationMs: -100))
+
+        let nanWithTool = AlmaActivityDurationBreakdown(thinkingSeconds: .nan, toolDurationMs: 500)
+        XCTAssertEqual(nanWithTool?.thinkingMs, 0)
+        XCTAssertEqual(nanWithTool?.toolMs, 500)
+        XCTAssertEqual(nanWithTool?.totalText, "500ms")
+
+        let huge = AlmaActivityDurationBreakdown(
+            thinkingSeconds: Double.greatestFiniteMagnitude,
+            toolDurationMs: Int.max
+        )
+        XCTAssertNotNil(huge)
+        XCTAssertEqual(huge?.thinkingMs, Int.max / 2)
+        XCTAssertEqual(huge?.toolMs, Int.max / 2)
+        XCTAssertEqual(huge?.thinkPercentText, "50%")
+        XCTAssertEqual(huge?.toolPercentText, "50%")
+
+        // Unified duration formatting boundaries
+        XCTAssertEqual(AlmaActivityDurationBreakdown.formatUnifiedDuration(ms: 24), "24ms")
+        XCTAssertEqual(AlmaActivityDurationBreakdown.formatUnifiedDuration(ms: 1_000), "1s")
+        XCTAssertEqual(AlmaActivityDurationBreakdown.formatUnifiedDuration(ms: 1_200), "1.2s")
+        XCTAssertEqual(AlmaActivityDurationBreakdown.formatUnifiedDuration(ms: 9_960), "10s")
+        XCTAssertEqual(AlmaActivityDurationBreakdown.formatUnifiedDuration(ms: 59_600), "1m")
+        XCTAssertEqual(AlmaActivityDurationBreakdown.formatUnifiedDuration(ms: 120_000), "2m")
+        XCTAssertEqual(AlmaActivityDurationBreakdown.formatUnifiedDuration(ms: 3_600_000), "1h")
+        XCTAssertEqual(AlmaActivityDurationBreakdown.formatUnifiedDuration(ms: 3_900_000), "1h 5m")
+    }
+
+    @MainActor
+    func testActivitySummaryIncludesThinkingCountAndRendersCapsuleHTML() {
+        let tools = (0..<68).map { idx in
+            AlmaTimelineSegment.ToolCallEntry(
+                itemID: UUID(),
+                callID: "call-\(idx)",
+                title: "Read /tmp/repo/Sources/file-\(idx).swift",
+                kind: "read",
+                input: nil,
+                output: "ok",
+                status: .outputAvailable,
+                durationMs: 100,
+                createdAt: Date()
+            )
+        }
+
+        XCTAssertEqual(
+            AlmaActivitySummaryFormatter.summaryText(
+                thinkingCount: 5,
+                toolEntries: tools,
+                permissionCount: 0,
+                repoRootPath: nil,
+                isChinese: true
+            ),
+            "5 次思考与 68 个工具"
+        )
+        XCTAssertEqual(
+            AlmaActivitySummaryFormatter.summaryText(
+                thinkingCount: 3,
+                toolEntries: [],
+                permissionCount: 0,
+                repoRootPath: nil,
+                isChinese: true
+            ),
+            "3 次思考"
+        )
+        XCTAssertEqual(
+            AlmaActivitySummaryFormatter.summaryText(
+                thinkingCount: 5,
+                toolEntries: tools,
+                permissionCount: 1,
+                repoRootPath: nil,
+                isChinese: true
+            ),
+            "5 次思考 · 68 个工具 · 1 项权限"
+        )
+        XCTAssertEqual(
+            AlmaActivitySummaryFormatter.summaryText(
+                thinkingCount: 5,
+                toolEntries: tools,
+                permissionCount: 0,
+                repoRootPath: nil,
+                isChinese: false
+            ),
+            "5 thoughts & 68 tools"
+        )
+        XCTAssertEqual(
+            AlmaActivitySummaryFormatter.summaryText(
+                thinkingCount: 1,
+                toolEntries: Array(tools.prefix(1)),
+                permissionCount: 0,
+                repoRootPath: nil,
+                isChinese: false
+            ),
+            "1 thought & 1 tool"
+        )
+        XCTAssertEqual(
+            AlmaActivitySummaryFormatter.summaryText(
+                thinkingCount: 0,
+                toolEntries: Array(tools.prefix(3)),
+                permissionCount: 0,
+                repoRootPath: nil,
+                isChinese: true
+            ),
+            "用了 3 个工具"
+        )
+        XCTAssertEqual(
+            AlmaActivitySummaryFormatter.summaryText(
+                thinkingCount: 0,
+                toolEntries: [],
+                permissionCount: 2,
+                repoRootPath: nil,
+                isChinese: false
+            ),
+            "2 approvals"
+        )
+        // Single tool without thinking/permissions shortens repo root path
+        let singleTool = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-single",
+            title: "Inspect /Users/demo/project/Sources/file-0.swift",
+            kind: nil,
+            input: nil,
+            output: "ok",
+            status: .outputAvailable,
+            durationMs: 100,
+            createdAt: Date()
+        )
+        let singleSummary = AlmaActivitySummaryFormatter.summaryText(
+            thinkingCount: 0,
+            toolEntries: [singleTool],
+            permissionCount: 0,
+            repoRootPath: "/Users/demo/project",
+            isChinese: true
+        )
+        XCTAssertEqual(singleSummary, "Inspect Sources/file-0.swift")
+
+        let html = AlmaWebTimelineHTMLBuilder.renderPanelActivityDurationHTML(
+            thinkingSeconds: 29,
+            toolDurationMs: 24
+        )
+        XCTAssertTrue(html.contains("tl-p-time-pill"))
+        XCTAssertTrue(html.contains("tl-p-time-icon think"))
+        XCTAssertTrue(html.contains("tl-p-time-icon tool"))
+        XCTAssertTrue(html.contains("style=\"flex:96.00 1 0%\""))
+        XCTAssertTrue(html.contains("style=\"flex:4.00 1 0%\""))
+        XCTAssertFalse(html.contains("style=\"flex:96,"))
+        XCTAssertFalse(html.contains("data-tt-has-"))
+        XCTAssertTrue(html.contains("data-tt-think-val=\"29s\""))
+        XCTAssertTrue(html.contains("data-tt-think-pct=\"&gt;99%\""))
+        XCTAssertTrue(html.contains("data-tt-tool-val=\"24ms\""))
+        XCTAssertTrue(html.contains("data-tt-tool-pct=\"&lt;1%\""))
+        XCTAssertTrue(html.contains("data-tt-total-val=\"29s\""))
+
+        let onlyThinkHTML = AlmaWebTimelineHTMLBuilder.renderPanelActivityDurationHTML(
+            thinkingSeconds: 28,
+            toolDurationMs: 0
+        )
+        XCTAssertTrue(onlyThinkHTML.contains("tl-p-time-icon think"))
+        XCTAssertFalse(onlyThinkHTML.contains("tl-p-time-icon tool"))
+        XCTAssertTrue(onlyThinkHTML.contains("style=\"flex:100.00 1 0%\""))
+        XCTAssertTrue(onlyThinkHTML.contains("data-tt-think-val=\"28s\""))
+        XCTAssertFalse(onlyThinkHTML.contains("data-tt-tool-val"))
+        XCTAssertFalse(onlyThinkHTML.contains("data-tt-has-"))
+
+        let fractionalHTML = AlmaWebTimelineHTMLBuilder.renderPanelActivityDurationHTML(
+            thinkingSeconds: 374,
+            toolDurationMs: 135_000
+        )
+        XCTAssertTrue(fractionalHTML.contains("style=\"flex:73.48 1 0%\""))
+        XCTAssertTrue(fractionalHTML.contains("style=\"flex:26.52 1 0%\""))
+        XCTAssertFalse(fractionalHTML.contains(","))
+    }
 }

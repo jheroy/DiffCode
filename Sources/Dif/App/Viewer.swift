@@ -352,6 +352,14 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var markdownPreviewScrollMemory: [String: MarkdownPreviewScrollState] = [:]
     /// Live synchronous scroll-state provider registered by the currently mounted `MarkdownFilePreviewView`.
     @ObservationIgnored var activeMarkdownScrollProvider: (() -> (documentKey: String, state: MarkdownPreviewScrollState)?)?
+    /// Live "Copy as Markdown" handler registered by the currently mounted `MarkdownFilePreviewView`, tagged by documentKey.
+    @ObservationIgnored var activeMarkdownCopyAsMarkdown: (documentKey: String, handler: (@escaping @MainActor (Bool) -> Void) -> Void)?
+
+    func clearMarkdownCopyAsMarkdown(forKey key: String) {
+        if activeMarkdownCopyAsMarkdown?.documentKey == key {
+            activeMarkdownCopyAsMarkdown = nil
+        }
+    }
     /// Canonical document key matching the currently loaded `document` (updated in `apply`, never stale during async loads).
     var loadedMarkdownDocumentKey: String? = nil
     /// Repo root path matching the currently loaded `document` so cross-project loads never re-evaluate old Markdown with the new repo root.

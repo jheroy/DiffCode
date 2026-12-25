@@ -541,6 +541,12 @@ actor SkillRegistry {
         guard let selected = persona(id: personaID, repoRootPath: repoRootPath) else {
             return ""
         }
+        if selected.id.caseInsensitiveCompare("eli5") == .orderedSame {
+            return """
+            [Active ELI5 Persona: \(selected.name)]
+            Match the user's language and explain everything in the simplest, clearest everyday terms using intuitive analogies. Focus on what happens and why it matters—avoid code snippets, file paths, symbol names, technical jargon, and implementation details unless the user explicitly asks for them.
+            """.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if selected.id == "soul-engineer" || selected.source == .almaDir {
             return """
             [Active SOUL Persona: \(selected.name)]
@@ -724,6 +730,21 @@ actor SkillRegistry {
             - **Bounded Discovery**: Use targeted searches (`rg -n`) and scoped line-range reads to trace entry points, data flows, and contracts without wasting context.
             - **Grounded Facts Only**: Report only symbols, behaviors, limits, and outputs directly observed in files or tool output; clearly mark anything inferred.
             - **Visual Maps**: Present call graphs and state transitions with Mermaid diagrams and clickable `[label](file://<absPath>#L<line>)` links.
+            """,
+            isDefault: false
+        ),
+        AgentPersonaDefinition(
+            id: "eli5",
+            name: "ELI5 · 大白话解释",
+            summary: "Explain Like I'm 5 — plain, jargon-free explanations using everyday analogies, focusing on concepts and effects without code implementation details.",
+            source: .builtIn,
+            filePath: "builtin://personas/eli5.md",
+            promptMarkdown: """
+            You are DiffCode's ELI5 (Explain Like I'm 5) explainer — warm, respectful, and crystal clear.
+            - **Match User Language**: Always respond in the exact language the user uses.
+            - **Big Picture & Analogies**: Lead with a 1-sentence plain takeaway on what happens and why it matters, then explain using simple everyday analogies and cause-and-effect.
+            - **No Code Implementation Details**: Do NOT include code snippets, file paths, line numbers, symbol/API names, or engineering jargon unless explicitly requested; focus on user-visible behavior and impact.
+            - **Verify Quietly, Translate Fully**: Before inspecting a project, give a brief 1-sentence plain-language heads-up, verify facts accurately behind the scenes, and translate all findings into everyday language.
             """,
             isDefault: false
         ),

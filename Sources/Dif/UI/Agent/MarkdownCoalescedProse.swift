@@ -232,6 +232,7 @@ extension NSAttributedString.Key {
     static let almaBlockquoteStripe = NSAttributedString.Key("dif.almaBlockquoteStripe")
     static let almaThematicRule = NSAttributedString.Key("dif.almaThematicRule")
     static let almaHeadingDivider = NSAttributedString.Key("dif.almaHeadingDivider")
+    static let almaHeadingLevel = NSAttributedString.Key("dif.almaHeadingLevel")
 }
 
 struct MarkdownProseDecorationFlags: OptionSet, Hashable, Sendable {
@@ -883,6 +884,7 @@ enum MarkdownCoalescedProseBuilder {
                     ? (level <= 2 ? 5 : 0)
                     : (typography.blockSpacing + (level <= 2 ? 5 : 1))
                 mutable.addAttribute(.paragraphStyle, value: pStyle, range: range)
+                mutable.addAttribute(.almaHeadingLevel, value: NSNumber(value: min(6, max(1, level))), range: range)
                 if level <= 2 {
                     mutable.addAttribute(.almaHeadingDivider, value: NSNumber(value: true), range: range)
                     accumulator.decorationFlags.insert(.headingDivider)

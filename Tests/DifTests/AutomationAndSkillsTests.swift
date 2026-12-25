@@ -190,10 +190,22 @@ final class AutomationAndSkillsTests: XCTestCase {
         let personas = await registry.listPersonas(repoRootPath: fakeRepo.path)
         let ids = Set(personas.map(\.id))
 
-        XCTAssertTrue(Set(["soul-engineer", "developer", "architect", "researcher"]).isSubset(of: ids))
+        XCTAssertTrue(Set(["soul-engineer", "developer", "architect", "researcher", "eli5"]).isSubset(of: ids))
         XCTAssertTrue(ids.contains("alma-soul"))
         XCTAssertTrue(ids.contains("security-reviewer"))
         XCTAssertTrue(ids.contains("swift-expert"))
+
+        let eli5Persona = await registry.persona(id: "eli5", repoRootPath: fakeRepo.path)
+        XCTAssertEqual(eli5Persona?.id, "eli5")
+        XCTAssertEqual(eli5Persona?.source, .builtIn)
+        XCTAssertEqual(eli5Persona?.isDefault, false)
+        let eli5Preamble = await registry.buildPersonaPromptPreamble(personaID: "eli5", repoRootPath: fakeRepo.path)
+        XCTAssertTrue(eli5Preamble.contains("ELI5"))
+        XCTAssertTrue(eli5Preamble.contains("Big Picture & Analogies"))
+        XCTAssertTrue(eli5Preamble.contains("No Code Implementation Details"))
+        let eli5Reminder = await registry.buildPersonaTurnReminder(personaID: "eli5", repoRootPath: fakeRepo.path)
+        XCTAssertTrue(eli5Reminder.contains("Active ELI5 Persona"))
+        XCTAssertTrue(eli5Reminder.contains("avoid code snippets"))
 
         let defaultPersona = await registry.persona(id: nil, repoRootPath: fakeRepo.path)
         XCTAssertEqual(defaultPersona?.id, "soul-engineer")
@@ -241,6 +253,14 @@ final class AutomationAndSkillsTests: XCTestCase {
         )
         XCTAssertFalse(nonePromptWithSkill.contains("# Persona:"))
         XCTAssertTrue(nonePromptWithSkill.contains("interactionMode == .plan"))
+
+        // Even when exported into ~/.diffcode/personas/eli5.md (source == .almaDir), ELI5 keeps its dedicated reminder.
+        _ = try await registry.installDefaultPersonaTemplatesIfMissing(overwrite: false)
+        let eli5LocalPersona = await registry.persona(id: "eli5", repoRootPath: fakeRepo.path)
+        XCTAssertEqual(eli5LocalPersona?.source, .almaDir)
+        let eli5LocalReminder = await registry.buildPersonaTurnReminder(personaID: "eli5", repoRootPath: fakeRepo.path)
+        XCTAssertTrue(eli5LocalReminder.contains("Active ELI5 Persona"))
+        XCTAssertFalse(eli5LocalReminder.contains("Active SOUL Persona"))
     }
 
     // MARK: - PlanWeaveStore DAG & 3-Cycle Review Limit

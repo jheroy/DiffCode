@@ -442,6 +442,73 @@ final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked 
     }
 }
 
+// MARK: - Copy as Markdown Action Responder Protocol & Shared UI Helpers
+
+@MainActor
+@objc protocol AlmaMarkdownCopyActionResponder: AnyObject {
+    @objc optional func copyAsMarkdown(_ sender: Any?)
+}
+
+@MainActor
+enum AlmaMarkdownCopyUI {
+    static func makeMenuItem(target: AnyObject?) -> NSMenuItem {
+        let item = NSMenuItem(
+            title: L("Copy as Markdown", "复制为 Markdown"),
+            action: #selector(AlmaMarkdownCopyActionResponder.copyAsMarkdown(_:)),
+            keyEquivalent: "c"
+        )
+        item.keyEquivalentModifierMask = [.command, .option]
+        item.target = target
+        item.image = NSImage(systemSymbolName: "doc.richtext", accessibilityDescription: nil)
+        return item
+    }
+}
+
+/// Shared floating-pill icon button for "Copy as Markdown" with transient green checkmark feedback
+/// that automatically resets on selection change or view disappearance.
+struct AlmaCopyAsMarkdownPillButton<ResetID: Equatable>: View {
+    let resetID: ResetID
+    var verticalPadding: CGFloat = 4
+    let onCopy: (@escaping @MainActor (Bool) -> Void) -> Void
+
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>? = nil
+
+    var body: some View {
+        Button {
+            onCopy { ok in
+                guard ok else { return }
+                resetTask?.cancel()
+                copied = true
+                resetTask = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.2))
+                    guard !Task.isCancelled else { return }
+                    copied = false
+                }
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.richtext")
+                .font(.ui(size: 10.5, weight: .semibold))
+                .foregroundStyle(copied ? Color.difAdded : Color.difText2)
+                .padding(.horizontal, 8)
+                .padding(.vertical, verticalPadding)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .difHelp(L("Copy as Markdown (⌥⌘C)", "复制为 Markdown (⌥⌘C)"))
+        .onChange(of: resetID) { _, _ in
+            resetTask?.cancel()
+            resetTask = nil
+            copied = false
+        }
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+            copied = false
+        }
+    }
+}
+
 // MARK: - Subclass of WKWebView with Native Keyboard Scroll & Context Menu Integration
 
 /// `WKWebView` tailored for DiffCode's Markdown previews and Agent timelines:
@@ -449,13 +516,15 @@ final class AlmaWebAssetSchemeHandler: NSObject, WKURLSchemeHandler, @unchecked 
 /// - Preserves `AlmaScrollKeyboardSupport` (`Space`, `Shift+Space`, `Ctrl+F/B/D/U`, `gg`, `G`)
 /// - Merges app-specific `NSMenuItem`s into WebKit's native right-click menu
 @MainActor
-final class AlmaWKWebView: WKWebView {
+final class AlmaWKWebView: WKWebView, AlmaMarkdownCopyActionResponder {
     var contextMenuItemsProvider: (() -> [NSMenuItem])?
     var contextMenuItemsForEventProvider: ((NSEvent) -> [NSMenuItem])?
     var onContextMenuClosed: (() -> Void)?
     var onKeyboardScrollAction: ((AlmaScrollKeyAction) -> Void)?
     var interceptKeyboardScrollAction: ((AlmaScrollKeyAction) -> Bool)?
     var onUserScrollWheel: (() -> Void)?
+    var hasCopyableMarkdownSelection: (() -> Bool)?
+    var copySelectionAsMarkdownHandler: (() -> Void)?
     private var ggKeyState = AlmaGGKeySequenceState()
 
     private static let sharedAssetSchemeHandler = AlmaWebAssetSchemeHandler()
@@ -471,6 +540,11 @@ final class AlmaWKWebView: WKWebView {
         let config = Self.makeSharedConfiguration()
         userContentController.addUserScript(WKUserScript(
             source: Self.smoothScrollScriptSource,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        userContentController.addUserScript(WKUserScript(
+            source: AlmaWebSelectionMarkdownSerializer.scriptSource,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         ))
@@ -840,8 +914,49 @@ final class AlmaWKWebView: WKWebView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func copySelectionAsMarkdown(completion: (@MainActor (Bool) -> Void)? = nil) {
+        let js = "(function(){ return (window.__difSelectionToMarkdown && window.__difSelectionToMarkdown()) || ''; })();"
+        evaluateJavaScript(js) { value, _ in
+            let raw = (value as? String) ?? ""
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                completion?(false)
+                return
+            }
+            AgentSnapshotClipboard.copyText(raw)
+            completion?(true)
+        }
+    }
+
+    @objc func copyAsMarkdown(_ sender: Any?) {
+        if let handler = copySelectionAsMarkdownHandler {
+            handler()
+        } else {
+            copySelectionAsMarkdown()
+        }
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(AlmaMarkdownCopyActionResponder.copyAsMarkdown(_:)) {
+            return hasCopyableMarkdownSelection?() ?? true
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
+        let copyIndex = menu.items.firstIndex { item in
+            item.action == #selector(NSText.copy(_:))
+                || item.identifier?.rawValue == "WKMenuItemIdentifierCopy"
+        }
+        let hasSelection = (copyIndex != nil) || (hasCopyableMarkdownSelection?() == true)
+        if hasSelection {
+            let mdItem = AlmaMarkdownCopyUI.makeMenuItem(target: self)
+            if let copyIndex {
+                menu.insertItem(mdItem, at: copyIndex + 1)
+            } else {
+                menu.insertItem(mdItem, at: 0)
+            }
+        }
         let extraItems = contextMenuItemsForEventProvider?(event) ?? contextMenuItemsProvider?() ?? []
         guard !extraItems.isEmpty else { return }
         if !menu.items.isEmpty {
@@ -2549,7 +2664,7 @@ enum AlmaWebMarkdownRenderer {
         let langBadge = trimmedLang.isEmpty ? "text" : escapeHTML(trimmedLang)
         let langClass = spec.name == "Go" ? " lang-go" : ""
         return """
-        <div class="md-code-card\(langClass)" data-code-source="\(escapeHTML(code))">
+        <div class="md-code-card\(langClass)" data-code-lang="\(escapeHTML(trimmedLang))" data-code-source="\(escapeHTML(code))">
             <div class="md-code-hdr">
                 <span class="md-code-lang">\(langBadge)</span>
                 <div class="md-code-actions">\(wrapButton)\(browserButton)<button type="button" class="md-mini-btn" data-action="copy-code">\(copyLabel)</button></div>
@@ -2653,7 +2768,7 @@ enum AlmaWebMarkdownRenderer {
         let wrapButton = renderWrapButton()
         let statsHTML = "<span style=\"color:var(--dif-added);margin-left:6px;\">+\(additions)</span><span style=\"color:var(--dif-removed);margin-left:4px;\">-\(deletions)</span>"
         return """
-        <div class="md-code-card" data-code-source="\(escapeHTML(code))">
+        <div class="md-code-card" data-code-lang="diff" data-code-source="\(escapeHTML(code))">
             <div class="md-code-hdr">
                 <span class="md-code-lang">diff \(statsHTML)</span>
                 <div class="md-code-actions">\(wrapButton)<button type="button" class="md-mini-btn" data-action="copy-code">\(copyLabel)</button></div>
@@ -2701,7 +2816,7 @@ enum AlmaWebMarkdownRenderer {
             case .image(let alt, let src):
                 atLineStart = false
                 if let resolved = resolveImageSrc(src, repoRootPath: repoRootPath, documentFilePath: documentFilePath) {
-                    out += "<img class=\"md-img\" src=\"\(escapeHTML(resolved))\" alt=\"\(escapeHTML(alt))\" decoding=\"async\"/>"
+                    out += "<img class=\"md-img\" src=\"\(escapeHTML(resolved))\" data-md-src=\"\(escapeHTML(src))\" alt=\"\(escapeHTML(alt))\" decoding=\"async\"/>"
                 } else {
                     out += escapeHTML(alt.isEmpty ? src : alt)
                 }
@@ -3207,4 +3322,767 @@ enum AlmaWebCopyMenuHelper {
             completionHandler: nil
         )
     }
+}
+
+// MARK: - WebKit Selection to Markdown Serializer
+
+enum AlmaWebSelectionMarkdownSerializer {
+    nonisolated static let scriptSource: String = #"""
+    (function(){
+        if (window.__difSelectionToMarkdown) return;
+
+        const IGNORED_SELECTOR = [
+            '[hidden]',
+            '[data-dif-md-skip="1"]',
+            '.md-code-hdr',
+            '.md-table-actions',
+            '.md-task-box',
+            'button',
+            'noscript',
+            'script',
+            'style',
+            '.tl-assistant-footer',
+            '.tl-user-footer',
+            '.tl-hover-tools',
+            '.tl-time-label',
+            '.tl-p-time-host',
+            '.tl-p-dur',
+            '.tl-p-timer-pill',
+            '.tl-p-running-bar',
+            '.tl-turn-meta',
+            '.tl-chip-strip',
+            '.tl-bubble-footer',
+            '.tl-ref-row',
+            '.tl-actions',
+            '.tl-handover',
+            '.tl-earlier-banner',
+            '.tl-activity-hdr',
+            '.tl-phase-badge',
+            '.tl-phase-overflow',
+            '.tl-phase-subhdr',
+            '.tl-orb-canvas',
+            '.tl-svg'
+        ].join(',');
+
+        const INLINE_WRAP_MAP = {
+            STRONG: ['**', '**'], B: ['**', '**'],
+            EM: ['*', '*'], I: ['*', '*'],
+            S: ['~~', '~~'], DEL: ['~~', '~~'], STRIKE: ['~~', '~~'],
+            MARK: ['==', '=='],
+            U: ['<u>', '</u>'],
+            SUP: ['<sup>', '</sup>'],
+            SUB: ['<sub>', '</sub>']
+        };
+
+        const BLOCK_TAGS = new Set([
+            'H1','H2','H3','H4','H5','H6',
+            'P','BLOCKQUOTE','UL','OL','LI','PRE','HR','TABLE','DIV','SECTION','ARTICLE'
+        ]);
+
+        const COLLAPSE_RULES = [
+            ['.md-mermaid-src', '.md-code-card', 'show-source'],
+            ['.tl-prompt-collapse', null, 'open'],
+            ['.tl-activity-body', '.tl-activity-cluster', 'open'],
+            ['.tl-tool-collapse', '.tl-tool-row', 'open'],
+            ['.tl-p-collapse', '.tl-p-panel', 'open'],
+            ['.tl-p-think-collapse', '.tl-p-think', 'open'],
+            ['.tl-p-tool-collapse', '.tl-p-tool-well, .tl-p-tool-item', 'open'],
+            ['.tl-p-output-collapse', '.tl-p-output-wrap', 'open']
+        ];
+
+        function closestEl(node, selector) {
+            if (!node) return null;
+            const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+            return (el && typeof el.closest === 'function') ? el.closest(selector) : null;
+        }
+
+        function isIgnoredEl(el) {
+            return !!(el && el.nodeType === Node.ELEMENT_NODE
+                && typeof el.matches === 'function'
+                && el.matches(IGNORED_SELECTOR));
+        }
+
+        function isBlockElement(el) {
+            return !!(el && el.nodeType === Node.ELEMENT_NODE && BLOCK_TAGS.has(el.tagName));
+        }
+
+        function parseOlNum(el, attr, fallback) {
+            const raw = el && el.getAttribute ? el.getAttribute(attr) : null;
+            if (raw === null || raw === '') return fallback;
+            const n = parseInt(raw, 10);
+            return isNaN(n) ? fallback : n;
+        }
+
+        function taskMarker(li) {
+            if (!li || !li.classList || !li.classList.contains('md-task-item')) return null;
+            const box = li.querySelector(':scope > .md-task-box');
+            return (box && box.classList && box.classList.contains('checked')) ? '- [x] ' : '- [ ] ';
+        }
+
+        function maxBacktickRun(str) {
+            let maxRun = 0, cur = 0;
+            for (let i = 0; i < str.length; i++) {
+                if (str.charCodeAt(i) === 96) {
+                    cur++;
+                    if (cur > maxRun) maxRun = cur;
+                } else {
+                    cur = 0;
+                }
+            }
+            return maxRun;
+        }
+
+        function makeInlineCode(raw) {
+            const text = String(raw || '').replace(/\r\n?/g, '\n');
+            if (!text) return '';
+            const ticks = '`'.repeat(maxBacktickRun(text) + 1);
+            const needsPad = text.startsWith('`') || text.endsWith('`')
+                || (text.startsWith(' ') && text.endsWith(' ') && text.trim().length > 0);
+            return needsPad ? (ticks + ' ' + text + ' ' + ticks) : (ticks + text + ticks);
+        }
+
+        function makeFence(raw, lang) {
+            let body = String(raw || '').replace(/\r\n?/g, '\n');
+            if (body.endsWith('\n')) body = body.slice(0, -1);
+            const ticks = '`'.repeat(Math.max(3, maxBacktickRun(body) + 1));
+            const cleanLang = String(lang || '').trim().split(/\s+/)[0] || '';
+            return ticks + cleanLang + '\n' + body + '\n' + ticks;
+        }
+
+        function wrapPreservingWS(inner, open, close) {
+            if (!inner || !inner.trim()) return inner || '';
+            const m = inner.match(/^(\s*)([\s\S]*?)(\s*)$/);
+            return m ? (m[1] + open + m[2] + close + m[3]) : (open + inner + close);
+        }
+
+        function formatDestination(url) {
+            const trimmed = String(url || '').trim();
+            if (!trimmed) return '';
+            if (/[\s()<>]/.test(trimmed)) {
+                return '<' + trimmed.replace(/[<>]/g, function(ch){ return ch === '<' ? '%3C' : '%3E'; }) + '>';
+            }
+            return trimmed;
+        }
+
+        function escapeAltText(alt) {
+            return String(alt || '').replace(/\r\n?/g, '\n').replace(/\n+/g, ' ').replace(/\]/g, '\\]');
+        }
+
+        function escapeUnescapedPipes(str) {
+            let out = '';
+            let backslashes = 0;
+            for (let i = 0; i < str.length; i++) {
+                const ch = str.charAt(i);
+                if (ch === '\\') {
+                    backslashes++;
+                    out += ch;
+                } else if (ch === '|') {
+                    out += (backslashes % 2 === 0) ? '\\|' : '|';
+                    backslashes = 0;
+                } else {
+                    backslashes = 0;
+                    out += ch;
+                }
+            }
+            return out;
+        }
+
+        function escapeTableCell(str) {
+            const normalized = String(str || '')
+                .replace(/\r\n?/g, '\n')
+                .trim()
+                .replace(/\n+/g, '<br>');
+            return escapeUnescapedPipes(normalized);
+        }
+
+        function alignToken(align) {
+            const a = String(align || '').toLowerCase();
+            if (a === 'center' || a === 'c') return ':---:';
+            if (a === 'right' || a === 'r') return '---:';
+            return ':---';
+        }
+
+        function serializeTableNode(tableRoot) {
+            const trs = Array.from(tableRoot.querySelectorAll('tr'));
+            if (!trs.length) return '';
+            const parsedRows = [];
+            let maxCols = 0;
+            const alignments = [];
+            for (let i = 0; i < trs.length; i++) {
+                const cellEls = Array.from(trs[i].children).filter(function(c){
+                    return c.tagName === 'TH' || c.tagName === 'TD';
+                });
+                if (!cellEls.length) continue;
+                const rowVals = [];
+                for (let c = 0; c < cellEls.length; c++) {
+                    const cell = cellEls[c];
+                    const align = (cell.style && cell.style.textAlign) || 'left';
+                    const span = Math.max(1, parseInt(cell.getAttribute('colspan') || '1', 10) || 1);
+                    const cellMd = escapeTableCell(serializeChildren(cell, { inTableCell: true }));
+                    for (let s = 0; s < span; s++) {
+                        if (alignments.length <= rowVals.length) alignments.push(align);
+                        rowVals.push(s === 0 ? cellMd : '');
+                    }
+                }
+                if (rowVals.length > maxCols) maxCols = rowVals.length;
+                parsedRows.push(rowVals);
+            }
+            if (!parsedRows.length || maxCols <= 0) return '';
+            function padRow(r) {
+                const out = [];
+                for (let c = 0; c < maxCols; c++) out.push(c < r.length ? r[c] : '');
+                return '| ' + out.join(' | ') + ' |';
+            }
+            const sep = [];
+            for (let c = 0; c < maxCols; c++) sep.push(alignToken(c < alignments.length ? alignments[c] : 'left'));
+            const lines = [padRow(parsedRows[0]), '| ' + sep.join(' | ') + ' |'];
+            for (let i = 1; i < parsedRows.length; i++) lines.push(padRow(parsedRows[i]));
+            return lines.join('\n');
+        }
+
+        function resolveCodeCardLang(card) {
+            const explicit = card.getAttribute('data-code-lang');
+            if (explicit !== null) return explicit.trim();
+            const badge = card.querySelector('.md-code-lang');
+            if (!badge) return '';
+            const txt = (badge.textContent || '').trim();
+            if (!txt || txt.toLowerCase() === 'text') return '';
+            if (txt.toLowerCase().startsWith('diff')) return 'diff';
+            if (txt.toLowerCase().startsWith('mermaid')) return 'mermaid';
+            return txt.split(/\s+/)[0] || '';
+        }
+
+        function intersectRange(range, container) {
+            if (!container) return null;
+            try {
+                const r = document.createRange();
+                r.selectNodeContents(container);
+                if (range.compareBoundaryPoints(Range.END_TO_START, r) >= 0) return null;
+                if (range.compareBoundaryPoints(Range.START_TO_END, r) <= 0) return null;
+                if (range.compareBoundaryPoints(Range.START_TO_START, r) > 0) {
+                    r.setStart(range.startContainer, range.startOffset);
+                }
+                if (range.compareBoundaryPoints(Range.END_TO_END, r) < 0) {
+                    r.setEnd(range.endContainer, range.endOffset);
+                }
+                return r;
+            } catch (_) {
+                return null;
+            }
+        }
+
+        function isSelectionCoveringWholeOrLineOfCode(range, codeEl, selectedText) {
+            if (selectedText.indexOf('\n') !== -1) return true;
+            const full = (codeEl.textContent || '').replace(/\r\n?/g, '\n');
+            if (selectedText.trim() === full.trim() && full.trim().length > 0) return true;
+            try {
+                const beforeRange = document.createRange();
+                beforeRange.selectNodeContents(codeEl);
+                if (range.compareBoundaryPoints(Range.START_TO_START, beforeRange) > 0) {
+                    beforeRange.setEnd(range.startContainer, range.startOffset);
+                } else {
+                    beforeRange.collapse(true);
+                }
+                const afterRange = document.createRange();
+                afterRange.selectNodeContents(codeEl);
+                if (range.compareBoundaryPoints(Range.END_TO_END, afterRange) < 0) {
+                    afterRange.setStart(range.endContainer, range.endOffset);
+                } else {
+                    afterRange.collapse(false);
+                }
+                const beforeStr = beforeRange.toString();
+                const afterStr = afterRange.toString();
+                return (beforeStr.length === 0 || beforeStr.endsWith('\n'))
+                    && (afterStr.length === 0 || afterStr.startsWith('\n'));
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function isSelectionAtElementStart(range, el) {
+            try {
+                const br = document.createRange();
+                br.selectNodeContents(el);
+                if (range.compareBoundaryPoints(Range.START_TO_START, br) > 0) {
+                    br.setEnd(range.startContainer, range.startOffset);
+                    const frag = br.cloneContents();
+                    frag.querySelectorAll(IGNORED_SELECTOR).forEach(function(n){ n.remove(); });
+                    return (frag.textContent || '').trim().length === 0;
+                }
+                return true;
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function findStartLIInOL(olEl, startContainer, startOffset) {
+            if (startContainer === olEl) {
+                const nodes = olEl.childNodes;
+                for (let i = Math.max(0, startOffset); i < nodes.length; i++) {
+                    const n = nodes[i];
+                    if (n.nodeType === Node.ELEMENT_NODE && n.tagName === 'LI') return n;
+                }
+                return null;
+            }
+            const li = closestEl(startContainer, 'li');
+            return (li && li.parentElement === olEl) ? li : null;
+        }
+
+        function computeOrderedListItemNumber(olEl, targetLi) {
+            let num = parseOlNum(olEl, 'start', 1);
+            const children = olEl.children;
+            for (let i = 0; i < children.length; i++) {
+                const child = children[i];
+                if (child.tagName !== 'LI') continue;
+                num = parseOlNum(child, 'value', num);
+                if (child === targetLi) return num;
+                num += 1;
+            }
+            return num;
+        }
+
+        function markCollapsedHiddenElements(range) {
+            const marked = [];
+            const ca = range.commonAncestorContainer;
+            const root = (ca && ca.nodeType === Node.ELEMENT_NODE ? ca : (ca && ca.parentElement)) || document.body;
+            if (!root || typeof root.querySelectorAll !== 'function') return marked;
+            for (let r = 0; r < COLLAPSE_RULES.length; r++) {
+                const sel = COLLAPSE_RULES[r][0];
+                const ownerSel = COLLAPSE_RULES[r][1];
+                const openClass = COLLAPSE_RULES[r][2];
+                const nodes = root.querySelectorAll(sel);
+                for (let i = 0; i < nodes.length; i++) {
+                    const el = nodes[i];
+                    const owner = ownerSel ? el.closest(ownerSel) : el;
+                    if (!owner || !owner.classList.contains(openClass)) {
+                        el.setAttribute('data-dif-md-skip', '1');
+                        marked.push(el);
+                    }
+                }
+            }
+            return marked;
+        }
+
+        function serializeCodeCardNode(card) {
+            if (card.classList && card.classList.contains('md-mermaid-card')) {
+                if (card.classList.contains('show-source')) {
+                    const srcEl = card.querySelector('.md-mermaid-src code') || card.querySelector('.md-mermaid-src');
+                    const picked = srcEl ? (srcEl.textContent || '') : '';
+                    return picked.trim() ? makeFence(picked, 'mermaid') : '';
+                }
+                const bodyEl = card.querySelector('.md-mermaid-body');
+                if (!bodyEl) return '';
+                const src = card.getAttribute('data-mermaid-source');
+                return src ? makeFence(src, 'mermaid') : '';
+            }
+            const codeEl = card.querySelector('pre code') || card.querySelector('pre');
+            const codeText = codeEl ? (codeEl.textContent || '') : '';
+            if (!codeText.trim()) return '';
+            return makeFence(codeText, resolveCodeCardLang(card));
+        }
+
+        function serializeList(listEl, ctx) {
+            const isOrdered = listEl.tagName === 'OL';
+            const baseIndent = (ctx && ctx.listIndent) || '';
+            let num = isOrdered ? parseOlNum(listEl, 'data-dif-ol-start', parseOlNum(listEl, 'start', 1)) : 1;
+            const outLines = [];
+            const children = Array.from(listEl.children);
+            for (let i = 0; i < children.length; i++) {
+                const child = children[i];
+                if (child.tagName !== 'LI') {
+                    const extra = serializeNode(child, ctx).trim();
+                    if (extra) outLines.push(baseIndent + extra);
+                    continue;
+                }
+                let marker = '- ';
+                if (isOrdered) {
+                    num = parseOlNum(child, 'value', num);
+                    marker = num + '. ';
+                    num += 1;
+                } else {
+                    marker = taskMarker(child) || '- ';
+                }
+                const contIndent = baseIndent + ' '.repeat(marker.length);
+                const itemText = serializeMixedNodes(
+                    child.querySelector(':scope > .md-task-content') || child,
+                    { listIndent: contIndent, inListItem: true }
+                );
+                if (!itemText) continue;
+                const itemLines = itemText.split('\n');
+                outLines.push(itemLines.map(function(line, idx){
+                    if (idx === 0) return baseIndent + marker + line;
+                    if (!line.trim()) return '';
+                    return line.startsWith(contIndent) ? line : (contIndent + line);
+                }).join('\n'));
+            }
+            return outLines.join('\n');
+        }
+
+        function serializeMixedNodes(container, ctx) {
+            const parts = [];
+            let inlineBuf = '';
+            const isListItem = !!(ctx && ctx.inListItem);
+            function flushInline() {
+                const cleaned = inlineBuf.replace(/[ \t]+\n/g, '\n').trim();
+                if (cleaned) parts.push({ kind: 'inline', text: cleaned });
+                inlineBuf = '';
+            }
+            const nodes = Array.from(container.childNodes);
+            for (let i = 0; i < nodes.length; i++) {
+                const n = nodes[i];
+                if (n.nodeType === Node.ELEMENT_NODE && isIgnoredEl(n)) continue;
+                if (n.nodeType === Node.ELEMENT_NODE && isBlockElement(n)) {
+                    flushInline();
+                    const isList = (n.tagName === 'UL' || n.tagName === 'OL');
+                    const blk = isList
+                        ? serializeList(n, ctx)
+                        : serializeNode(n, ctx).trim();
+                    if (blk) parts.push({ kind: isList ? 'list' : 'block', text: blk });
+                } else {
+                    inlineBuf += serializeNode(n, Object.assign({}, ctx, { inInline: true }));
+                }
+            }
+            flushInline();
+            if (!parts.length) return '';
+            let out = parts[0].text;
+            for (let i = 1; i < parts.length; i++) {
+                const sep = (isListItem && parts[i].kind === 'list') ? '\n' : '\n\n';
+                out += sep + parts[i].text;
+            }
+            return out;
+        }
+
+        function serializeChildren(parent, ctx) {
+            let out = '';
+            const nodes = Array.from(parent.childNodes);
+            for (let i = 0; i < nodes.length; i++) out += serializeNode(nodes[i], ctx);
+            return out;
+        }
+
+        function serializeNode(node, ctx) {
+            ctx = ctx || {};
+            if (!node) return '';
+            if (node.nodeType === Node.TEXT_NODE) {
+                return (node.nodeValue || '').replace(/\r\n?/g, '\n');
+            }
+            if (node.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+                return serializeMixedNodes(node, ctx);
+            }
+            if (node.nodeType !== Node.ELEMENT_NODE || isIgnoredEl(node)) return '';
+
+            const tag = node.tagName;
+            if (node.classList && (node.classList.contains('md-mermaid-card') || node.classList.contains('md-code-card'))) {
+                return serializeCodeCardNode(node);
+            }
+            if (node.classList && node.classList.contains('md-table-card')) {
+                const tableEl = node.querySelector('table');
+                return tableEl ? serializeTableNode(tableEl) : '';
+            }
+
+            const inlineWrap = INLINE_WRAP_MAP[tag];
+            if (inlineWrap) {
+                return wrapPreservingWS(
+                    serializeChildren(node, Object.assign({}, ctx, { inInline: true })),
+                    inlineWrap[0],
+                    inlineWrap[1]
+                );
+            }
+
+            switch (tag) {
+                case 'H1': case 'H2': case 'H3': case 'H4': case 'H5': case 'H6': {
+                    const inner = serializeChildren(node, Object.assign({}, ctx, { inInline: true })).trim();
+                    return inner ? ('#'.repeat(parseInt(tag.charAt(1), 10)) + ' ' + inner) : '';
+                }
+                case 'P':
+                    return serializeChildren(node, Object.assign({}, ctx, { inInline: true })).trim();
+                case 'BR':
+                    return ctx.inTableCell ? '\n' : '  \n';
+                case 'HR':
+                    return '---';
+                case 'KBD': {
+                    const inner = (node.textContent || '').trim();
+                    return inner ? ('<kbd>' + inner + '</kbd>') : '';
+                }
+                case 'CODE':
+                    if (node.parentElement && node.parentElement.tagName === 'PRE') return node.textContent || '';
+                    return makeInlineCode(node.textContent || '');
+                case 'PRE': {
+                    const codeChild = node.querySelector('code');
+                    const raw = codeChild ? (codeChild.textContent || '') : (node.textContent || '');
+                    return raw ? makeFence(raw, '') : '';
+                }
+                case 'A': {
+                    const href = (node.getAttribute('href') || '').trim();
+                    const label = serializeChildren(node, Object.assign({}, ctx, { inInline: true }));
+                    if (!href || /^javascript:/i.test(href)) return label;
+                    const dest = formatDestination(href);
+                    if (!label.trim()) return dest;
+                    return wrapPreservingWS(label, '[', '](' + dest + ')');
+                }
+                case 'IMG': {
+                    const alt = escapeAltText(node.getAttribute('alt') || '');
+                    const mdSrc = (node.getAttribute('data-md-src') || '').trim();
+                    const rawSrc = (node.getAttribute('src') || '').trim();
+                    const src = mdSrc || (rawSrc && !rawSrc.startsWith('dif-asset://') ? rawSrc : '');
+                    return src ? ('![' + alt + '](' + formatDestination(src) + ')') : alt;
+                }
+                case 'BLOCKQUOTE': {
+                    const inner = serializeMixedNodes(node, ctx).trim();
+                    if (!inner) return '';
+                    return inner.split('\n').map(function(l){ return l.length ? ('> ' + l) : '>'; }).join('\n');
+                }
+                case 'UL':
+                case 'OL':
+                    return serializeList(node, ctx);
+                case 'LI': {
+                    const marker = taskMarker(node) || '- ';
+                    const content = serializeMixedNodes(
+                        node.querySelector(':scope > .md-task-content') || node,
+                        { listIndent: ' '.repeat(marker.length), inListItem: true }
+                    );
+                    return content ? (marker + content) : '';
+                }
+                case 'TABLE':
+                    return serializeTableNode(node);
+                case 'THEAD': case 'TBODY': case 'TFOOT': case 'TR': {
+                    const wrapTable = document.createElement('table');
+                    wrapTable.appendChild(node.cloneNode(true));
+                    return serializeTableNode(wrapTable);
+                }
+                case 'DIV': case 'SECTION': case 'ARTICLE':
+                    return serializeMixedNodes(node, ctx);
+                default:
+                    return serializeChildren(node, ctx);
+            }
+        }
+
+        function wrapWithInlineAncestors(fragment, commonAncestor) {
+            let cur = commonAncestor && commonAncestor.nodeType === Node.TEXT_NODE
+                ? commonAncestor.parentElement
+                : commonAncestor;
+            let content = fragment;
+            while (cur && cur.nodeType === Node.ELEMENT_NODE) {
+                if (isBlockElement(cur)) break;
+                const tag = cur.tagName;
+                if (tag === 'CODE' && cur.parentElement && cur.parentElement.tagName === 'PRE') {
+                    const raw = content.textContent || '';
+                    if (raw.indexOf('\n') !== -1) {
+                        const pre = document.createElement('pre');
+                        const code = document.createElement('code');
+                        code.textContent = raw;
+                        pre.appendChild(code);
+                        const nextFrag = document.createDocumentFragment();
+                        nextFrag.appendChild(pre);
+                        return nextFrag;
+                    }
+                }
+                if (INLINE_WRAP_MAP[tag] || tag === 'CODE' || tag === 'KBD' || tag === 'A') {
+                    const shell = cur.cloneNode(false);
+                    shell.appendChild(content);
+                    const nextFrag = document.createDocumentFragment();
+                    nextFrag.appendChild(shell);
+                    content = nextFrag;
+                }
+                cur = cur.parentElement;
+            }
+            return content;
+        }
+
+        function applyBlockAncestorContext(markdown, range) {
+            if (!markdown) return '';
+            const ca = range.commonAncestorContainer;
+            const caEl = ca && ca.nodeType === Node.TEXT_NODE ? ca.parentElement : ca;
+            if (!caEl || caEl.nodeType !== Node.ELEMENT_NODE) return markdown;
+            let out = markdown;
+
+            const headingEl = caEl.closest('h1,h2,h3,h4,h5,h6');
+            if (headingEl && headingEl.contains(range.startContainer) && headingEl.contains(range.endContainer)) {
+                if (range.toString().trim() === (headingEl.textContent || '').trim()
+                    || isSelectionAtElementStart(range, headingEl)) {
+                    out = '#'.repeat(parseInt(headingEl.tagName.charAt(1), 10)) + ' ' + out;
+                }
+            }
+
+            const liEl = caEl.closest('li');
+            if (liEl && liEl.contains(range.startContainer) && liEl.contains(range.endContainer)
+                && isSelectionAtElementStart(range, liEl)) {
+                const parentList = liEl.parentElement;
+                const marker = (parentList && parentList.tagName === 'OL')
+                    ? (computeOrderedListItemNumber(parentList, liEl) + '. ')
+                    : (taskMarker(liEl) || '- ');
+                out = marker + out;
+            }
+
+            let bqDepth = 0, outerBq = null, cursor = caEl;
+            while (cursor && cursor.nodeType === Node.ELEMENT_NODE) {
+                if (cursor.tagName === 'BLOCKQUOTE'
+                    && cursor.contains(range.startContainer)
+                    && cursor.contains(range.endContainer)) {
+                    bqDepth += 1;
+                    outerBq = cursor;
+                }
+                cursor = cursor.parentElement;
+            }
+            if (bqDepth > 0 && outerBq) {
+                if (out.indexOf('\n') !== -1
+                    || isSelectionAtElementStart(range, outerBq)
+                    || range.toString().trim() === (outerBq.textContent || '').trim()) {
+                    const prefix = '> '.repeat(bqDepth);
+                    out = out.split('\n').map(function(l){ return l.length ? (prefix + l) : prefix.trimEnd(); }).join('\n');
+                }
+            }
+            return out;
+        }
+
+        function normalizeFinalMarkdown(md) {
+            const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
+            const out = [];
+            let fenceChar = '', fenceLen = 0, blankRun = 0;
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                const m = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+                if (fenceLen === 0) {
+                    const opensFence = m && (m[1].charAt(0) === '~' || m[2].indexOf('`') === -1);
+                    if (opensFence) {
+                        fenceChar = m[1].charAt(0);
+                        fenceLen = m[1].length;
+                        blankRun = 0;
+                        out.push(line);
+                        continue;
+                    }
+                    if (!line.trim()) {
+                        blankRun += 1;
+                        if (blankRun <= 1 && out.length > 0) out.push('');
+                    } else {
+                        blankRun = 0;
+                        out.push(line.endsWith('  ') ? line : line.replace(/[ \t]+$/, ''));
+                    }
+                } else {
+                    out.push(line);
+                    if (new RegExp('^\\s*' + fenceChar + '{' + fenceLen + ',}\\s*$').test(line)) {
+                        fenceChar = '';
+                        fenceLen = 0;
+                    }
+                }
+            }
+            while (out.length && !out[out.length - 1].trim()) out.pop();
+            return out.join('\n');
+        }
+
+        window.__difSelectionToMarkdown = function() {
+            const sel = window.getSelection && window.getSelection();
+            if (!sel || sel.isCollapsed || !sel.rangeCount) return '';
+            const rawPlain = sel.toString();
+            if (!rawPlain || !rawPlain.trim()) return '';
+            try {
+                const range = sel.getRangeAt(0);
+
+                // 1. Single Mermaid / Code card fast path
+                const startCard = closestEl(range.startContainer, '.md-mermaid-card, .md-code-card');
+                const endCard = closestEl(range.endContainer, '.md-mermaid-card, .md-code-card');
+                if (startCard && startCard === endCard) {
+                    if (startCard.classList.contains('md-mermaid-card')) {
+                        const startSrc = closestEl(range.startContainer, '.md-mermaid-src');
+                        const endSrc = closestEl(range.endContainer, '.md-mermaid-src');
+                        if (startSrc && startSrc === endSrc) {
+                            const codeEl = startSrc.querySelector('code') || startSrc;
+                            const inter = intersectRange(range, codeEl);
+                            const picked = inter ? inter.toString() : '';
+                            if (picked.trim()) {
+                                return isSelectionCoveringWholeOrLineOfCode(range, codeEl, picked)
+                                    ? makeFence(picked, 'mermaid')
+                                    : makeInlineCode(picked);
+                            }
+                        }
+                        const fullMermaid = startCard.getAttribute('data-mermaid-source') || '';
+                        return fullMermaid ? makeFence(fullMermaid, 'mermaid') : rawPlain.trim();
+                    }
+                    const lang = resolveCodeCardLang(startCard);
+                    const codeEl = startCard.querySelector('pre code') || startCard.querySelector('pre');
+                    const inter = intersectRange(range, codeEl);
+                    const picked = inter ? inter.toString() : '';
+                    if (picked.trim()) {
+                        return isSelectionCoveringWholeOrLineOfCode(range, codeEl, picked)
+                            ? makeFence(picked, lang)
+                            : makeInlineCode(picked);
+                    }
+                    return '';
+                }
+
+                // 2. Single Table card fast path
+                const startTableCard = closestEl(range.startContainer, '.md-table-card');
+                const endTableCard = closestEl(range.endContainer, '.md-table-card');
+                if (startTableCard && startTableCard === endTableCard) {
+                    const startCell = closestEl(range.startContainer, 'th, td');
+                    const endCell = closestEl(range.endContainer, 'th, td');
+                    if (!(startCell && startCell === endCell)) {
+                        const tableEl = startTableCard.querySelector('table');
+                        const inter = intersectRange(range, tableEl);
+                        if (inter) {
+                            const wrap = document.createElement('table');
+                            wrap.appendChild(inter.cloneContents());
+                            const subTable = serializeTableNode(wrap);
+                            if (subTable) return subTable;
+                        }
+                    }
+                }
+
+                // 3. Mark collapsed hidden nodes & partial <ol> starting numbers prior to cloneContents()
+                const markedOLs = [];
+                const markedHidden = markCollapsedHiddenElements(range);
+                let frag;
+                try {
+                    let node = range.startContainer;
+                    while (node && node !== range.commonAncestorContainer && node !== document.body) {
+                        if (node.nodeType === Node.ELEMENT_NODE && node.tagName === 'OL') {
+                            const startLi = findStartLIInOL(node, range.startContainer, range.startOffset);
+                            if (startLi) {
+                                node.setAttribute('data-dif-ol-start', String(computeOrderedListItemNumber(node, startLi)));
+                                markedOLs.push(node);
+                            }
+                        } else if (node.nodeType === Node.ELEMENT_NODE && node.tagName === 'LI'
+                            && node.parentElement && node.parentElement.tagName === 'OL') {
+                            const ol = node.parentElement;
+                            if (ol !== range.commonAncestorContainer && !ol.hasAttribute('data-dif-ol-start')) {
+                                ol.setAttribute('data-dif-ol-start', String(computeOrderedListItemNumber(ol, node)));
+                                markedOLs.push(ol);
+                            }
+                        }
+                        node = node.parentElement;
+                    }
+                    frag = range.cloneContents();
+                } finally {
+                    for (let i = 0; i < markedOLs.length; i++) markedOLs[i].removeAttribute('data-dif-ol-start');
+                    for (let i = 0; i < markedHidden.length; i++) markedHidden[i].removeAttribute('data-dif-md-skip');
+                }
+
+                // 4. Wrap fragment when commonAncestor is <OL>/<UL> (cloneContents omits container itself)
+                const caEl = range.commonAncestorContainer && range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+                    ? range.commonAncestorContainer
+                    : null;
+                if (caEl && (caEl.tagName === 'OL' || caEl.tagName === 'UL')) {
+                    const listShell = caEl.cloneNode(false);
+                    if (caEl.tagName === 'OL') {
+                        const startLi = findStartLIInOL(caEl, range.startContainer, range.startOffset);
+                        if (startLi) {
+                            listShell.setAttribute('data-dif-ol-start', String(computeOrderedListItemNumber(caEl, startLi)));
+                        }
+                    }
+                    listShell.appendChild(frag);
+                    const nextFrag = document.createDocumentFragment();
+                    nextFrag.appendChild(listShell);
+                    frag = nextFrag;
+                }
+
+                const wrapped = wrapWithInlineAncestors(frag, range.commonAncestorContainer);
+                let md = serializeMixedNodes(wrapped, {});
+                md = applyBlockAncestorContext(md, range);
+                md = normalizeFinalMarkdown(md);
+                return md || rawPlain.trim();
+            } catch (_) {
+                return rawPlain.trim();
+            }
+        };
+    })();
+    """#
 }

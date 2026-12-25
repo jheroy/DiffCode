@@ -5578,6 +5578,7 @@ struct MermaidFullscreenPreviewSheet: View {
             } else {
                 ScrollView([.horizontal, .vertical]) {
                     MermaidDiagramView(diagram: diagram, zoomScale: zoom, fontFamily: fontFamily, textStyle: textStyle)
+                        .environment(\.almaMermaidDiagramSource, sourceCode)
                         .padding(20)
                         .frame(
                             minWidth: max(0, viewportSize.width),
@@ -5723,6 +5724,17 @@ private struct MermaidPieLabelsPreferenceKey: PreferenceKey {
     }
 }
 
+private struct AlmaMermaidDiagramSourceKey: EnvironmentKey {
+    static let defaultValue: String = ""
+}
+
+extension EnvironmentValues {
+    var almaMermaidDiagramSource: String {
+        get { self[AlmaMermaidDiagramSourceKey.self] }
+        set { self[AlmaMermaidDiagramSourceKey.self] = newValue }
+    }
+}
+
 private struct MermaidTextSelectionOverlay: NSViewRepresentable {
     let labels: [MermaidSelectableLabel]
     let zoomScale: CGFloat
@@ -5730,9 +5742,11 @@ private struct MermaidTextSelectionOverlay: NSViewRepresentable {
     let fontFamily: String?
     let textStyle: MermaidTextStyle
     let selectionCoordinator: AlmaMarkdownSelectionCoordinator?
+    @Environment(\.almaMermaidDiagramSource) private var mermaidSource
 
     func makeNSView(context: Context) -> MermaidTextSelectionNSView {
         let view = MermaidTextSelectionNSView.Pool.acquire()
+        view.mermaidSource = mermaidSource
         view.update(
             labels: labels,
             zoomScale: zoomScale,
@@ -5745,6 +5759,7 @@ private struct MermaidTextSelectionOverlay: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MermaidTextSelectionNSView, context: Context) {
+        nsView.mermaidSource = mermaidSource
         nsView.update(
             labels: labels,
             zoomScale: zoomScale,
@@ -5763,7 +5778,7 @@ private struct MermaidTextSelectionOverlay: NSViewRepresentable {
 /// Transparent TextKit-backed overlay enabling character-level selection, multi-node drag selection,
 /// double/triple click, Shift+click, Cmd+A/C, and right-click context menu over rendered Mermaid Canvas diagrams.
 @MainActor
-final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation, AlmaScrollGatedCursorTarget {
+final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation, AlmaScrollGatedCursorTarget, AlmaMarkdownCopyActionResponder {
     @MainActor
     enum Pool {
         static let maxPooledViews = 12
@@ -5898,6 +5913,7 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation, AlmaScroll
 
     private var entries: [Entry] = []
     private var lastSignature: ContentSignature?
+    var mermaidSource: String = ""
     private var zoomScale: CGFloat = 1.0
     private var targetCanvasSize: CGSize = .zero
     private(set) var prefersPlainBackingLayer: Bool = true
@@ -6051,6 +6067,7 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation, AlmaScroll
         teardown()
         entries.removeAll(keepingCapacity: false)
         lastSignature = nil
+        mermaidSource = ""
         zoomScale = 1.0
         targetCanvasSize = .zero
         updateBackingLayerPreference(for: .zero)
@@ -6704,7 +6721,14 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation, AlmaScroll
                 text: text,
                 localRect: rect,
                 from: self,
-                suppressFloatingPill: suppressFloatingPill
+                suppressFloatingPill: suppressFloatingPill,
+                onCopyAsMarkdown: { [weak self] completion in
+                    guard let self else {
+                        completion(false)
+                        return
+                    }
+                    completion(self.copySelectedMarkdown(to: .general))
+                }
             ) { [weak self] in
                 guard let self else { return }
                 self.clearLocalSelectionState()
@@ -6723,8 +6747,25 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation, AlmaScroll
         return pasteboard.setString(text, forType: .string)
     }
 
+    @discardableResult
+    func copySelectedMarkdown(to pasteboard: NSPasteboard) -> Bool {
+        let text = currentSelectedText
+        guard !text.isEmpty else { return false }
+        let trimmedSource = mermaidSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        let markdown = trimmedSource.isEmpty
+            ? text
+            : AlmaNativeMarkdownSelectionSerializer.serializeMermaidSource(mermaidSource)
+        guard !markdown.isEmpty else { return false }
+        pasteboard.clearContents()
+        return pasteboard.setString(markdown, forType: .string)
+    }
+
     @objc func copy(_ sender: Any?) {
         copySelectedText(to: .general)
+    }
+
+    @objc func copyAsMarkdown(_ sender: Any?) {
+        copySelectedMarkdown(to: .general)
     }
 
     @objc override func selectAll(_ sender: Any?) {
@@ -6742,7 +6783,8 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation, AlmaScroll
     }
 
     @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(copy(_:)) {
+        if menuItem.action == #selector(copy(_:))
+            || menuItem.action == #selector(AlmaMarkdownCopyActionResponder.copyAsMarkdown(_:)) {
             return !currentSelectedText.isEmpty
         }
         if menuItem.action == #selector(selectAll(_:)) {
@@ -6840,6 +6882,7 @@ final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation, AlmaScroll
             copyItem.keyEquivalentModifierMask = .command
             copyItem.target = self
             menu.addItem(copyItem)
+            menu.addItem(AlmaMarkdownCopyUI.makeMenuItem(target: self))
         }
         let selectAllItem = NSMenuItem(title: L("Select All", "全选"), action: #selector(selectAll(_:)), keyEquivalent: "a")
         selectAllItem.keyEquivalentModifierMask = .command
