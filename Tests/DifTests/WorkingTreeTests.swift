@@ -472,4 +472,113 @@ final class WorkingTreeTests: XCTestCase {
             )
         )
     }
+
+    func testKeyboardListCenteredOriginYAndRowVisibility() {
+        let rowCount = 230
+        let rowHeight: CGFloat = 22
+        let docHeight = KeyboardListScrollBounds.expectedContentHeight(rowCount: rowCount, rowHeight: rowHeight)
+        let docBounds = CGRect(x: 0, y: 0, width: 320, height: docHeight)
+        let viewportHeight: CGFloat = 900
+        let targetIndex = 167
+
+        func centered(
+            row: Int,
+            count: Int = rowCount,
+            bounds: CGRect = docBounds,
+            viewport: CGFloat = viewportHeight,
+            flipped: Bool = true
+        ) -> CGFloat? {
+            KeyboardListScrollBounds.centeredOriginY(
+                forRowAt: row,
+                rowCount: count,
+                rowHeight: rowHeight,
+                documentBounds: bounds,
+                viewportHeight: viewport,
+                isFlipped: flipped
+            )
+        }
+
+        func visible(
+            row: Int,
+            count: Int = rowCount,
+            originY: CGFloat,
+            bounds: CGRect = docBounds,
+            viewport: CGFloat = viewportHeight,
+            flipped: Bool = true
+        ) -> Bool {
+            KeyboardListScrollBounds.isRowVisible(
+                at: row,
+                rowCount: count,
+                rowHeight: rowHeight,
+                currentOriginY: originY,
+                documentBounds: bounds,
+                viewportHeight: viewport,
+                isFlipped: flipped
+            )
+        }
+
+        // Row far below initial top viewport centers precisely.
+        XCTAssertEqual(centered(row: targetIndex), 3239)
+        XCTAssertFalse(visible(row: targetIndex, originY: 0))
+        XCTAssertTrue(visible(row: targetIndex, originY: 3239))
+
+        // Top and bottom rows clamp cleanly to document bounds.
+        XCTAssertEqual(centered(row: 0), 0)
+        XCTAssertEqual(centered(row: rowCount - 1), docHeight - viewportHeight)
+
+        // Returns nil while document has not yet grown to full expectedContentHeight — even when
+        // the stale height already exceeds the target row's own bottom offset.
+        XCTAssertNil(centered(row: targetIndex, bounds: CGRect(x: 0, y: 0, width: 320, height: 400)))
+        XCTAssertNil(centered(row: 10, bounds: CGRect(x: 0, y: 0, width: 320, height: 600)))
+        XCTAssertNil(centered(row: targetIndex, viewport: 0))
+
+        // Non-flipped tall document centers and reports visibility accurately.
+        let nonFlippedY = centered(row: targetIndex, flipped: false)
+        XCTAssertNotNil(nonFlippedY)
+        if let nonFlippedY {
+            XCTAssertTrue(visible(row: targetIndex, originY: nonFlippedY, flipped: false))
+        }
+
+        // Non-flipped short document (shorter than viewport) clamps to top-aligned origin, not bottom.
+        let shortCount = 5
+        let shortHeight = KeyboardListScrollBounds.expectedContentHeight(rowCount: shortCount, rowHeight: rowHeight)
+        let shortBounds = CGRect(x: 0, y: 0, width: 320, height: shortHeight)
+        let expectedTopAlignedY = shortBounds.maxY - viewportHeight
+        XCTAssertEqual(centered(row: 0, count: shortCount, bounds: shortBounds, flipped: false), expectedTopAlignedY)
+        XCTAssertTrue(visible(row: 0, count: shortCount, originY: expectedTopAlignedY, bounds: shortBounds, flipped: false))
+    }
+
+    @MainActor
+    func testFollowRevealsWhenFilterActiveOrForced() {
+        let project = Project(url: URL(fileURLWithPath: "/tmp/dif-follow-test-repo"))
+        project.tab = .files
+        let path = "docs/nexus_guide.md"
+        project.treeSelectedID = TreeRow.fileID(path)
+        project.treeExpanded = ["docs"]
+
+        let store = AppStore.shared
+        let origFollow = store.settings.followFile
+        let origList = store.listVisible
+        store.settings.followFile = true
+        store.listVisible = true
+        defer {
+            store.settings.followFile = origFollow
+            store.listVisible = origList
+        }
+
+        // Active filter prevents treating the file as already visible in the full tree.
+        project.treeFilter = "nexus"
+        let tokenBeforeFilter = project.treeRevealToken
+        store.follow(path, in: project)
+        XCTAssertEqual(project.treeFilter, "")
+        XCTAssertEqual(project.treeRevealToken, tokenBeforeFilter + 1)
+
+        // With filter cleared, file selected, and ancestor expanded, passive follow is a no-op.
+        store.follow(path, in: project)
+        XCTAssertEqual(project.treeRevealToken, tokenBeforeFilter + 1)
+
+        // Explicit force (e.g. toggling followFile ON) still triggers reveal to scroll into view.
+        store.follow(path, in: project, force: true)
+        XCTAssertEqual(project.treeRevealToken, tokenBeforeFilter + 2)
+    }
 }

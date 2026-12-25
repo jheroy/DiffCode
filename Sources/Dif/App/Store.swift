@@ -2681,9 +2681,16 @@ final class AppStore {
     }
 
     /// "Always Select Opened File": the tree follows whatever the viewer shows.
-    func follow(_ path: String, in project: Project) {
-        guard settings.followFile, listVisible, project.tab == .files, project.treeSelectedID != TreeRow.fileID(path) else { return }
+    func follow(_ path: String, in project: Project, force: Bool = false) {
+        guard settings.followFile, listVisible, project.tab == .files else { return }
         if !settings.showHiddenFiles, FileTree.isHiddenPath(path) { return }
+        if !force {
+            let filterEmpty = project.treeFilter.trimmingCharacters(in: .whitespaces).isEmpty
+            let alreadyVisible = filterEmpty
+                && project.treeSelectedID == TreeRow.fileID(path)
+                && FileTree.ancestors(of: path).allSatisfy { project.treeExpanded.contains($0) }
+            guard !alreadyVisible else { return }
+        }
         project.revealInTree(path, flash: false)
     }
 

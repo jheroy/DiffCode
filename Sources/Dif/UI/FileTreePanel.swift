@@ -25,7 +25,7 @@ struct FileTreePanel: View {
         let filtering = isFiltering
         let indent = Self.indent(for: rows, width: store.settings.listWidth)
         let guide = filtering ? nil : activeGuide(in: rows)
-        let onScreen = store.viewer.request.flatMap { $0.root == project.url ? TreeRow.fileID($0.path) : nil }
+        let onScreen = openedFilePath.map(TreeRow.fileID)
         VStack(spacing: 0) {
             HStack(spacing: 1) {
                 FilterField(text: $project.treeFilter, placeholder: L("Filter files", "筛选文件"), trailingPadding: 4)
@@ -44,7 +44,13 @@ struct FileTreePanel: View {
                         .contextMenu {
                             Toggle(L("Always Select Opened File", "始终定位打开的文件"), isOn: Binding(
                                 get: { store.settings.followFile },
-                                set: { store.settings.followFile = $0; store.settings.save() }))
+                                set: { enabled in
+                                    store.settings.followFile = enabled
+                                    store.settings.save()
+                                    if enabled, let path = openedFilePath {
+                                        store.follow(path, in: project, force: true)
+                                    }
+                                }))
                         }
                     IconButton(symbol: "arrow.down.right.and.arrow.up.left", help: L("Collapse All", "全部折叠"), size: 11) {
                         project.treeExpanded.removeAll()
@@ -80,6 +86,7 @@ struct FileTreePanel: View {
                              onClick: { row in if row.isDirectory { toggle(row) } },
                              onDoubleClick: { row in if !row.isDirectory { open(row) } },
                              revealToken: project.treeRevealToken,
+                             revealOnAppear: true,
                              onScroll: { offset in
                                  let index = max(0, Int((offset - 4) / UI.s(Self.rowHeight)))
                                  if scroll.topIndex != index { scroll.topIndex = index }
@@ -108,7 +115,14 @@ struct FileTreePanel: View {
         .onAppear {
             project.syncTreeFilterShowHidden(store.settings.showHiddenFiles)
             project.loadTree()
+            if store.settings.followFile, let path = openedFilePath {
+                store.follow(path, in: project)
+            }
         }
+    }
+
+    private var openedFilePath: String? {
+        store.viewer.request.flatMap { $0.root == project.url ? $0.path : nil }
     }
 
     private var isFiltering: Bool {

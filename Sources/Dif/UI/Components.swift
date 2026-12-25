@@ -1370,18 +1370,30 @@ struct KeyboardList<Row: Identifiable, Content: View>: View where Row.ID == Stri
                 }
                 .padding(.vertical, 4)
                 .background(alignment: .topLeading) {
+                    let scaledRowHeight = UI.s(rowHeight)
+                    let selectedIndex = selection.flatMap { id in rows.firstIndex { $0.id == id } }
                     ScrollProbe(
                         rowCount: rows.count,
+                        rowHeight: scaledRowHeight,
                         expectedContentHeight: KeyboardListScrollBounds.expectedContentHeight(
                             rowCount: rows.count,
-                            rowHeight: UI.s(rowHeight)
+                            rowHeight: scaledRowHeight
                         ),
+                        revealRowIndex: selectedIndex,
+                        revealRowID: selection,
+                        revealToken: revealToken,
+                        revealOnAppear: revealOnAppear,
                         onScroll: onScroll,
                         onClampedToTop: {
                             if let firstID = rows.first?.id {
                                 DispatchQueue.main.async {
                                     proxy.scrollTo(firstID, anchor: .top)
                                 }
+                            }
+                        },
+                        onRevealFallback: { id in
+                            if selection == id {
+                                proxy.scrollTo(id, anchor: .center)
                             }
                         }
                     )
@@ -1404,13 +1416,6 @@ struct KeyboardList<Row: Identifiable, Content: View>: View where Row.ID == Stri
                 // After this update's layout, so rows that were just revealed can be scrolled to.
                 DispatchQueue.main.async {
                     if let id = selection { withAnimation(.snappy(duration: 0.22)) { proxy.scrollTo(id, anchor: .center) } }
-                }
-            }
-            .onAppear {
-                if revealOnAppear, let id = selection {
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(id, anchor: .center)
-                    }
                 }
             }
         }
@@ -1616,24 +1621,136 @@ enum KeyboardListScrollBounds {
         }
         return nil
     }
+
+    private static func rowCenterGeometry(
+        forRowAt rowIndex: Int,
+        rowCount: Int,
+        rowHeight: CGFloat,
+        verticalPadding: CGFloat,
+        documentBounds: CGRect,
+        viewportHeight: CGFloat,
+        isFlipped: Bool,
+        topInset: CGFloat,
+        bottomInset: CGFloat
+    ) -> (desiredY: CGFloat, clampedY: CGFloat, visibleHeight: CGFloat)? {
+        guard rowIndex >= 0, rowIndex < rowCount, rowHeight > 0, viewportHeight > 1 else { return nil }
+        let expectedHeight = expectedContentHeight(rowCount: rowCount, rowHeight: rowHeight, verticalPadding: verticalPadding)
+        guard documentBounds.height + 1 >= expectedHeight else { return nil }
+
+        let visibleHeight = max(0, viewportHeight - topInset - bottomInset)
+        let rowOffsetFromTop = verticalPadding + (CGFloat(rowIndex) + 0.5) * rowHeight
+        if isFlipped {
+            let minValidY = documentBounds.minY - topInset
+            let maxValidY = max(minValidY, documentBounds.maxY + bottomInset - viewportHeight)
+            let desiredY = (documentBounds.minY + rowOffsetFromTop) - visibleHeight * 0.5 - topInset
+            return (desiredY, min(maxValidY, max(minValidY, desiredY)), visibleHeight)
+        } else {
+            let topAlignedY = documentBounds.maxY + topInset - viewportHeight
+            let bottomAlignedY = documentBounds.minY - bottomInset
+            let desiredY = (documentBounds.maxY - rowOffsetFromTop) - visibleHeight * 0.5 - bottomInset
+            let clampedY = topAlignedY <= bottomAlignedY
+                ? topAlignedY
+                : min(topAlignedY, max(bottomAlignedY, desiredY))
+            return (desiredY, clampedY, visibleHeight)
+        }
+    }
+
+    /// Returns the clip origin Y that centers the row at `rowIndex` in the viewport, clamped to valid
+    /// document scroll bounds, or `nil` when layout is not ready yet (empty viewport or document height
+    /// has not grown to the full expected content height).
+    static func centeredOriginY(
+        forRowAt rowIndex: Int,
+        rowCount: Int,
+        rowHeight: CGFloat,
+        verticalPadding: CGFloat = 4,
+        documentBounds: CGRect,
+        viewportHeight: CGFloat,
+        isFlipped: Bool,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0
+    ) -> CGFloat? {
+        rowCenterGeometry(
+            forRowAt: rowIndex,
+            rowCount: rowCount,
+            rowHeight: rowHeight,
+            verticalPadding: verticalPadding,
+            documentBounds: documentBounds,
+            viewportHeight: viewportHeight,
+            isFlipped: isFlipped,
+            topInset: topInset,
+            bottomInset: bottomInset
+        )?.clampedY
+    }
+
+    /// Returns `true` when the full row at `rowIndex` is already inside the visible clip rect.
+    static func isRowVisible(
+        at rowIndex: Int,
+        rowCount: Int,
+        rowHeight: CGFloat,
+        verticalPadding: CGFloat = 4,
+        currentOriginY: CGFloat,
+        documentBounds: CGRect,
+        viewportHeight: CGFloat,
+        isFlipped: Bool,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0,
+        tolerance: CGFloat = 1
+    ) -> Bool {
+        guard let geometry = rowCenterGeometry(
+            forRowAt: rowIndex,
+            rowCount: rowCount,
+            rowHeight: rowHeight,
+            verticalPadding: verticalPadding,
+            documentBounds: documentBounds,
+            viewportHeight: viewportHeight,
+            isFlipped: isFlipped,
+            topInset: topInset,
+            bottomInset: bottomInset
+        ), geometry.visibleHeight + tolerance * 2 >= rowHeight else { return false }
+        return abs(currentOriginY - geometry.desiredY) <= (geometry.visibleHeight - rowHeight) * 0.5 + tolerance
+    }
 }
 
-/// Reports how far the scroll view around it is scrolled and synchronously clamps overshot clip origins when a
-/// `LazyVStack` shrinks below the current scroll offset.
+/// Reports how far the scroll view around it is scrolled, synchronously clamps overshot clip origins when a
+/// `LazyVStack` shrinks below the current scroll offset, and ensures revealed rows scroll into view even
+/// when a list just mounted or expanded before AppKit finished laying out the new document height.
 private struct ScrollProbe: NSViewRepresentable {
     var rowCount: Int
+    var rowHeight: CGFloat
     var expectedContentHeight: CGFloat
+    var revealRowIndex: Int?
+    var revealRowID: String?
+    var revealToken: Int
+    var revealOnAppear: Bool
     var onScroll: ((CGFloat) -> Void)?
     var onClampedToTop: (() -> Void)?
+    var onRevealFallback: ((String) -> Void)?
 
     func makeNSView(context: Context) -> ProbeView { ProbeView() }
     func updateNSView(_ view: ProbeView, context: Context) {
         let shrank = rowCount < view.rowCount || expectedContentHeight + 0.5 < view.expectedContentHeight
+        let isFirst = view.lastRevealToken == nil
+        let tokenChanged = view.lastRevealToken != nil && view.lastRevealToken != revealToken
+        view.lastRevealToken = revealToken
         view.rowCount = rowCount
+        view.rowHeight = rowHeight
         view.expectedContentHeight = expectedContentHeight
+        view.revealRowIndex = revealRowIndex
+        view.revealRowID = revealRowID
         view.onScroll = onScroll
         view.onClampedToTop = onClampedToTop
+        view.onRevealFallback = onRevealFallback
+
+        if isFirst, revealOnAppear, let revealRowID {
+            view.armPendingReveal(rowID: revealRowID, immediate: true)
+        } else if tokenChanged, let revealRowID {
+            view.armPendingReveal(rowID: revealRowID, immediate: false)
+        } else if view.hasPendingReveal(otherThan: revealRowID) {
+            view.cancelPendingReveal()
+        }
+
         view.attach()
+        view.fulfillPendingRevealIfNeeded()
         if shrank {
             view.clampToBoundsIfOvershot()
             view.scheduleAsyncClamp()
@@ -1641,10 +1758,25 @@ private struct ScrollProbe: NSViewRepresentable {
     }
 
     final class ProbeView: NSView {
+        private struct PendingReveal {
+            let rowID: String
+            let immediate: Bool
+            var verificationReady: Bool
+            let deadline: CFTimeInterval
+        }
+
         var rowCount: Int = 0
+        var rowHeight: CGFloat = 24
         var expectedContentHeight: CGFloat = 0
+        var revealRowIndex: Int?
+        var revealRowID: String?
+        var lastRevealToken: Int?
         var onScroll: ((CGFloat) -> Void)?
         var onClampedToTop: (() -> Void)?
+        var onRevealFallback: ((String) -> Void)?
+
+        private var pendingReveal: PendingReveal?
+        private var revealGeneration: UInt64 = 0
 
         private weak var observedScrollView: NSScrollView?
         private weak var observedClipView: NSClipView?
@@ -1652,6 +1784,11 @@ private struct ScrollProbe: NSViewRepresentable {
         private var isUserLiveScrolling = false
         private var asyncClampGeneration: UInt64 = 0
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+        func hasPendingReveal(otherThan rowID: String?) -> Bool {
+            guard let pendingReveal else { return false }
+            return pendingReveal.rowID != rowID
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -1679,19 +1816,29 @@ private struct ScrollProbe: NSViewRepresentable {
             let nc = NotificationCenter.default
             if let clipView {
                 clipView.postsBoundsChangedNotifications = true
+                clipView.postsFrameChangedNotifications = true
                 observers.append(nc.addObserver(forName: NSView.boundsDidChangeNotification, object: clipView, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated { self?.boundsChanged() }
+                })
+                observers.append(nc.addObserver(forName: NSView.frameDidChangeNotification, object: clipView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.fulfillPendingRevealIfNeeded() }
                 })
             }
             if let docView {
                 docView.postsFrameChangedNotifications = true
                 observers.append(nc.addObserver(forName: NSView.frameDidChangeNotification, object: docView, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.clampToBoundsIfOvershot() }
+                    MainActor.assumeIsolated {
+                        self?.clampToBoundsIfOvershot()
+                        self?.fulfillPendingRevealIfNeeded()
+                    }
                 })
             }
             if let scrollView {
                 observers.append(nc.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: scrollView, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.isUserLiveScrolling = true }
+                    MainActor.assumeIsolated {
+                        self?.isUserLiveScrolling = true
+                        self?.cancelPendingReveal()
+                    }
                 })
                 observers.append(nc.addObserver(forName: NSScrollView.didEndLiveScrollNotification, object: scrollView, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
@@ -1702,6 +1849,94 @@ private struct ScrollProbe: NSViewRepresentable {
             }
             boundsChanged()
             clampToBoundsIfOvershot()
+            fulfillPendingRevealIfNeeded()
+        }
+
+        func armPendingReveal(rowID: String, immediate: Bool) {
+            pendingReveal = PendingReveal(
+                rowID: rowID,
+                immediate: immediate,
+                verificationReady: immediate,
+                deadline: CACurrentMediaTime() + 1.5
+            )
+            revealGeneration &+= 1
+            let generation = revealGeneration
+            if immediate {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.revealGeneration == generation else { return }
+                    self.fulfillPendingRevealIfNeeded()
+                }
+            } else {
+                // Allow SwiftUI's animated `proxy.scrollTo` (.snappy 0.22s) to finish first;
+                // only intervene if the target row still isn't visible afterward.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+                    guard let self, self.revealGeneration == generation else { return }
+                    self.pendingReveal?.verificationReady = true
+                    self.fulfillPendingRevealIfNeeded()
+                }
+            }
+        }
+
+        func cancelPendingReveal() {
+            pendingReveal = nil
+            revealGeneration &+= 1
+        }
+
+        func fulfillPendingRevealIfNeeded() {
+            guard !isUserLiveScrolling, let pending = pendingReveal, pending.verificationReady else { return }
+            if CACurrentMediaTime() > pending.deadline {
+                cancelPendingReveal()
+                return
+            }
+            guard revealRowID == pending.rowID, let rowIndex = revealRowIndex else { return }
+            guard let scrollView = observedScrollView,
+                  let clipView = observedClipView,
+                  let docView = scrollView.documentView else { return }
+            guard let targetY = KeyboardListScrollBounds.centeredOriginY(
+                forRowAt: rowIndex,
+                rowCount: rowCount,
+                rowHeight: rowHeight,
+                documentBounds: docView.bounds,
+                viewportHeight: clipView.bounds.height,
+                isFlipped: docView.isFlipped,
+                topInset: clipView.contentInsets.top,
+                bottomInset: clipView.contentInsets.bottom
+            ) else { return }
+
+            if !pending.immediate, KeyboardListScrollBounds.isRowVisible(
+                at: rowIndex,
+                rowCount: rowCount,
+                rowHeight: rowHeight,
+                currentOriginY: clipView.bounds.origin.y,
+                documentBounds: docView.bounds,
+                viewportHeight: clipView.bounds.height,
+                isFlipped: docView.isFlipped,
+                topInset: clipView.contentInsets.top,
+                bottomInset: clipView.contentInsets.bottom
+            ) {
+                pendingReveal = nil
+                return
+            }
+
+            let currentOrigin = clipView.bounds.origin
+            if abs(currentOrigin.y - targetY) > 0.5 {
+                clipView.scroll(to: NSPoint(x: currentOrigin.x, y: targetY))
+                scrollView.reflectScrolledClipView(clipView)
+                docView.needsLayout = true
+                onScroll?(max(0, clipView.bounds.origin.y))
+                if let onRevealFallback {
+                    let expectedID = pending.rowID
+                    let generation = revealGeneration
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self,
+                              !self.isUserLiveScrolling,
+                              self.revealGeneration == generation,
+                              self.revealRowID == expectedID else { return }
+                        onRevealFallback(expectedID)
+                    }
+                }
+            }
+            pendingReveal = nil
         }
 
         func scheduleAsyncClamp() {
@@ -1735,7 +1970,7 @@ private struct ScrollProbe: NSViewRepresentable {
             let minValidY = docView.isFlipped
                 ? (docView.bounds.minY - clipView.contentInsets.top)
                 : (docView.bounds.minY - clipView.contentInsets.bottom)
-            if currentY > clampedY + 0.5, clampedY <= minValidY + 0.5 {
+            if pendingReveal == nil, currentY > clampedY + 0.5, clampedY <= minValidY + 0.5 {
                 onClampedToTop?()
             }
         }
