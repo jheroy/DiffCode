@@ -1981,7 +1981,7 @@ enum AlmaWebTimelineHTMLBuilder {
             toolDurationMs: totalToolDurationMs ?? 0
         )
         let failHTML = hasFailure
-            ? "<span class=\"tl-p-err-icon\">\(sfIcon("exclamationmark.circle.fill", size: 11.5))</span>"
+            ? "<span class=\"tl-p-err-icon\" title=\"\(esc(L("Some steps failed", "包含失败步骤")))\">\(sfIcon("exclamationmark.circle.fill", size: 11.5))</span>"
             : ""
 
         let isOpen = rowStateStore?.panelActivityExpandedByID[groupID] ?? (toolDisclosureMode == .expanded)
@@ -2033,8 +2033,8 @@ enum AlmaWebTimelineHTMLBuilder {
                 <span class="tl-p-summary">\(esc(summaryText))</span>
                 \(overflowHTML)
                 <span class="tl-spacer"></span>
-                \(durHTML)
                 \(failHTML)
+                \(durHTML)
                 \(sfIcon("chevron.right", size: 9.5, extraClass: "tl-p-chevron", weight: "bold"))
             </button>
             <div class="tl-p-collapse">
@@ -2060,17 +2060,16 @@ enum AlmaWebTimelineHTMLBuilder {
 
         let posix = Locale(identifier: "en_US_POSIX")
         let singleCls = breakdown.hasBoth ? "" : " single"
-        var thinkIconHTML = ""
-        var toolIconHTML = ""
-        var pillSegsHTML = ""
-        var miniSegsHTML = ""
+        let placeholderIcon = "<span class=\"tl-p-time-icon placeholder\" aria-hidden=\"true\"></span>"
+        var thinkIconHTML = placeholderIcon
+        var toolIconHTML = placeholderIcon
+        var segsHTML = ""
         var attrs: [String] = []
 
         if breakdown.hasThinking {
             let flex = String(format: "%.2f", locale: posix, breakdown.thinkBarPercent)
             thinkIconHTML = "<span class=\"tl-p-time-icon think\">\(sfIcon("brain", size: 10.5, weight: "semibold"))</span>"
-            pillSegsHTML += "<span class=\"tl-p-time-seg think\" style=\"flex:\(flex) 1 0%\">\(esc(breakdown.capsuleThinkLabel))</span>"
-            miniSegsHTML += "<span class=\"tl-p-time-mini-seg think\" style=\"flex:\(flex) 1 0%\"></span>"
+            segsHTML += "<span class=\"tl-p-time-bar-seg think\" style=\"flex:\(flex) 1 0%\"></span>"
             attrs.append("data-tt-think-label=\"\(esc(L("Thinking", "思考时间")))\"")
             attrs.append("data-tt-think-val=\"\(esc(breakdown.thinkingText))\"")
             attrs.append("data-tt-think-pct=\"\(esc(breakdown.thinkPercentText))\"")
@@ -2078,8 +2077,7 @@ enum AlmaWebTimelineHTMLBuilder {
         if breakdown.hasTool {
             let flex = String(format: "%.2f", locale: posix, breakdown.toolBarPercent)
             toolIconHTML = "<span class=\"tl-p-time-icon tool\">\(sfIcon("wrench.and.screwdriver", size: 10, weight: "semibold"))</span>"
-            pillSegsHTML += "<span class=\"tl-p-time-seg tool\" style=\"flex:\(flex) 1 0%\">\(esc(breakdown.capsuleToolLabel))</span>"
-            miniSegsHTML += "<span class=\"tl-p-time-mini-seg tool\" style=\"flex:\(flex) 1 0%\"></span>"
+            segsHTML += "<span class=\"tl-p-time-bar-seg tool\" style=\"flex:\(flex) 1 0%\"></span>"
             attrs.append("data-tt-tool-label=\"\(esc(L("Tools", "工具时间")))\"")
             attrs.append("data-tt-tool-val=\"\(esc(breakdown.toolText))\"")
             attrs.append("data-tt-tool-pct=\"\(esc(breakdown.toolPercentText))\"")
@@ -2089,13 +2087,12 @@ enum AlmaWebTimelineHTMLBuilder {
 
         return """
         <span class="tl-p-time-host" \(attrs.joined(separator: " "))>
+            <span class="tl-p-dur tl-p-dur-total">\(esc(breakdown.totalText))</span>
             <span class="tl-p-time-bar-group">
                 \(thinkIconHTML)
-                <span class="tl-p-time-pill\(singleCls)">\(pillSegsHTML)</span>
-                <span class="tl-p-time-mini\(singleCls)">\(miniSegsHTML)</span>
+                <span class="tl-p-time-bar\(singleCls)">\(segsHTML)</span>
                 \(toolIconHTML)
             </span>
-            <span class="tl-p-dur tl-p-dur-total">\(esc(breakdown.totalText))</span>
         </span>
         """
     }
@@ -6817,6 +6814,9 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-p-dur-total {
             color: var(--dif-text2);
             font-weight: 550;
+            font-variant-numeric: tabular-nums;
+            min-width: 44px;
+            text-align: right;
         }
         .tl-p-time-host,
         .tl-p-time-bar-group,
@@ -6828,75 +6828,40 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
         .tl-p-time-host { gap: 7px; }
         .tl-p-time-bar-group { gap: 4.5px; }
         .tl-p-time-icon {
+            width: 11px;
+            height: 11px;
             justify-content: center;
             opacity: 0.92;
         }
+        .tl-p-time-icon.placeholder {
+            visibility: hidden;
+        }
         .tl-p-time-icon.think { color: var(--dif-accent); }
         .tl-p-time-icon.tool { color: var(--dif-added); }
-        .tl-p-time-pill {
-            width: 132px;
-            height: 17px;
-            border-radius: 5.5px;
-            overflow: hidden;
-            display: inline-flex;
-            background: color-mix(in srgb, var(--dif-text) 6%, transparent);
-            border: 0.7px solid var(--dif-glass-border);
-            font-family: var(--md-code-font);
-            font-size: 9.5px;
-            font-weight: 600;
-            line-height: 1;
-            flex: 0 0 auto;
-        }
-        .tl-p-time-seg {
-            height: 100%;
-            min-width: 6px;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            overflow: hidden;
-            white-space: nowrap;
-            padding: 0 2px;
-        }
-        .tl-p-time-seg.think {
-            background: color-mix(in srgb, var(--dif-accent) 22%, transparent);
-            color: color-mix(in srgb, var(--dif-accent) 88%, var(--dif-text));
-            border-right: 1px solid color-mix(in srgb, var(--dif-panel) 55%, transparent);
-        }
-        .tl-p-time-pill.single .tl-p-time-seg.think {
-            border-right: none;
-        }
-        .tl-p-time-seg.tool {
-            background: color-mix(in srgb, var(--dif-added) 22%, transparent);
-            color: color-mix(in srgb, var(--dif-added) 88%, var(--dif-text));
-        }
-        .tl-p-time-mini {
-            display: none;
-            width: 44px;
-            height: 5.5px;
+        .tl-p-time-bar {
+            width: 54px;
+            height: 6px;
             border-radius: 999px;
             overflow: hidden;
+            display: inline-flex;
             background: color-mix(in srgb, var(--dif-text) 8%, transparent);
             gap: 1.5px;
             flex: 0 0 auto;
         }
-        .tl-p-time-mini-seg {
+        .tl-p-time-bar-seg {
             height: 100%;
             min-width: 4px;
         }
-        .tl-p-time-mini-seg.think {
+        .tl-p-time-bar-seg.think {
             background: var(--dif-accent);
             border-radius: 999px 0 0 999px;
         }
-        .tl-p-time-mini-seg.tool {
+        .tl-p-time-bar-seg.tool {
             background: var(--dif-added);
             border-radius: 0 999px 999px 0;
         }
-        .tl-p-time-mini.single .tl-p-time-mini-seg {
+        .tl-p-time-bar.single .tl-p-time-bar-seg {
             border-radius: 999px;
-        }
-        @media (max-width: 520px) {
-            .tl-p-time-pill { display: none; }
-            .tl-p-time-mini { display: inline-flex; }
         }
         .tl-time-tooltip {
             position: fixed;
@@ -12293,9 +12258,6 @@ struct AlmaActivityDurationBreakdown: Equatable, Sendable {
 
     var thinkBarPercent: Double { barPercents.think }
     var toolBarPercent: Double { barPercents.tool }
-
-    var capsuleThinkLabel: String { (hasThinking && thinkBarPercent >= 22.0) ? thinkPercentText : "" }
-    var capsuleToolLabel: String { (hasTool && toolBarPercent >= 22.0) ? toolPercentText : "" }
 
     static func formatUnifiedDuration(ms: Int) -> String {
         guard ms > 0 else { return "0s" }

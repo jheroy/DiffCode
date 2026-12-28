@@ -2555,8 +2555,6 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertEqual(standard?.totalText, "8m 29s")
         XCTAssertEqual(standard?.thinkPercentText, "73%")
         XCTAssertEqual(standard?.toolPercentText, "27%")
-        XCTAssertEqual(standard?.capsuleThinkLabel, "73%")
-        XCTAssertEqual(standard?.capsuleToolLabel, "27%")
         XCTAssertEqual(standard?.hasBoth, true)
 
         // Extreme ratio scenario: 29s thinking + 24ms tools
@@ -2569,22 +2567,17 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertEqual(extreme?.toolPercentText, "<1%")
         XCTAssertEqual(extreme?.thinkBarPercent, 96.0)
         XCTAssertEqual(extreme?.toolBarPercent, 4.0)
-        XCTAssertEqual(extreme?.capsuleThinkLabel, ">99%")
-        XCTAssertEqual(extreme?.capsuleToolLabel, "")
 
         // Single-sided & empty cases
         let onlyThink = AlmaActivityDurationBreakdown(thinkingSeconds: 28, toolDurationMs: 0)
         XCTAssertEqual(onlyThink?.hasThinking, true)
         XCTAssertEqual(onlyThink?.hasTool, false)
         XCTAssertEqual(onlyThink?.thinkPercentText, "100%")
-        XCTAssertEqual(onlyThink?.capsuleThinkLabel, "100%")
-        XCTAssertEqual(onlyThink?.capsuleToolLabel, "")
 
         let onlyTool = AlmaActivityDurationBreakdown(thinkingSeconds: 0, toolDurationMs: 42_000)
         XCTAssertEqual(onlyTool?.hasThinking, false)
         XCTAssertEqual(onlyTool?.hasTool, true)
         XCTAssertEqual(onlyTool?.toolPercentText, "100%")
-        XCTAssertEqual(onlyTool?.capsuleToolLabel, "100%")
 
         XCTAssertNil(AlmaActivityDurationBreakdown(thinkingSeconds: 0, toolDurationMs: 0))
 
@@ -2731,7 +2724,9 @@ final class AgentTimelineGroupingTests: XCTestCase {
             thinkingSeconds: 29,
             toolDurationMs: 24
         )
-        XCTAssertTrue(html.contains("tl-p-time-pill"))
+        XCTAssertTrue(html.contains("tl-p-time-bar"))
+        XCTAssertTrue(html.contains("tl-p-time-bar-seg think"))
+        XCTAssertTrue(html.contains("tl-p-time-bar-seg tool"))
         XCTAssertTrue(html.contains("tl-p-time-icon think"))
         XCTAssertTrue(html.contains("tl-p-time-icon tool"))
         XCTAssertTrue(html.contains("style=\"flex:96.00 1 0%\""))
@@ -2743,6 +2738,13 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertTrue(html.contains("data-tt-tool-val=\"24ms\""))
         XCTAssertTrue(html.contains("data-tt-tool-pct=\"&lt;1%\""))
         XCTAssertTrue(html.contains("data-tt-total-val=\"29s\""))
+        // Total duration sits before the bar group so bars stay right-aligned across rows
+        if let durRange = html.range(of: "tl-p-dur-total"),
+           let barRange = html.range(of: "tl-p-time-bar-group") {
+            XCTAssertLessThan(durRange.lowerBound, barRange.lowerBound)
+        } else {
+            XCTFail("Expected both total duration and bar group in HTML")
+        }
 
         let onlyThinkHTML = AlmaWebTimelineHTMLBuilder.renderPanelActivityDurationHTML(
             thinkingSeconds: 28,
@@ -2750,6 +2752,7 @@ final class AgentTimelineGroupingTests: XCTestCase {
         )
         XCTAssertTrue(onlyThinkHTML.contains("tl-p-time-icon think"))
         XCTAssertFalse(onlyThinkHTML.contains("tl-p-time-icon tool"))
+        XCTAssertTrue(onlyThinkHTML.contains("tl-p-time-icon placeholder"))
         XCTAssertTrue(onlyThinkHTML.contains("style=\"flex:100.00 1 0%\""))
         XCTAssertTrue(onlyThinkHTML.contains("data-tt-think-val=\"28s\""))
         XCTAssertFalse(onlyThinkHTML.contains("data-tt-tool-val"))
