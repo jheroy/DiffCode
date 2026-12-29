@@ -858,6 +858,89 @@ final class AppStore {
         }
     }
 
+    /// Resolves `url` against open projects, prioritizing an optional project/root hint and then deepest root path.
+    /// Precomputes each project's canonical path once to avoid `O(N log N)` filesystem calls during sorting.
+    private func findOpenProjectContaining(
+        url: URL,
+        preferredProjectID: UUID? = nil,
+        hintedRoot: URL? = nil,
+        repoRootHint: String? = nil
+    ) -> (Project, String)? {
+        let canonicalProjects = projects.map { (project: $0, canonicalPath: LSPURI.canonicalFileURL($0.url).path) }
+        var ordered = canonicalProjects.sorted { $0.canonicalPath.count > $1.canonicalPath.count }.map(\.project)
+
+        var preferred: Project?
+        if let preferredProjectID {
+            preferred = project(preferredProjectID)
+        }
+        if preferred == nil, let hintedRoot {
+            let hintedPath = LSPURI.canonicalFileURL(hintedRoot).path
+            preferred = canonicalProjects.first(where: { $0.canonicalPath == hintedPath })?.project
+        }
+        if preferred == nil, let repoRootHint, !repoRootHint.isEmpty {
+            let hintedPath = LSPURI.canonicalFileURL(URL(fileURLWithPath: repoRootHint, isDirectory: true)).path
+            preferred = canonicalProjects.first(where: { $0.canonicalPath == hintedPath })?.project
+        }
+        if let preferred {
+            ordered.removeAll { $0.id == preferred.id }
+            ordered.insert(preferred, at: 0)
+        }
+
+        for candidate in ordered {
+            if let rel = LSPTargetResolver.relativePath(of: url, inside: candidate.url) {
+                return (candidate, rel)
+            }
+        }
+        return nil
+    }
+
+    /// Opens a verified local file target clicked inside an integrated terminal directly at its line and column.
+    func openFileFromTerminal(_ target: ExternalOpenTarget, projectID: UUID) {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: target.fileURL.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            return
+        }
+
+        externalOpenRequestGeneration &+= 1
+
+        if popup != nil, popup != .dialog {
+            dismissPopup(restoreFocus: false)
+        }
+
+        if let (candidate, relativePath) = findOpenProjectContaining(
+            url: target.fileURL,
+            preferredProjectID: projectID
+        ) {
+            if candidate.isDormant {
+                candidate.isDormant = false
+                candidate.startWatching()
+            }
+            openFile(
+                in: candidate,
+                path: relativePath,
+                line: target.line,
+                endLine: target.endLine,
+                column: target.column,
+                preserveChangesSelectionIfUnchanged: true
+            )
+            viewer.focusCanvas()
+            return
+        }
+
+        // Outside open repositories (e.g. Go stdlib or system scripts): open read-only without adding a project.
+        showViewerFromReplaceAgentIfNeeded()
+        openExternalFile(
+            fileURL: target.fileURL,
+            repoRoot: nil,
+            workspaceRoot: project(projectID)?.url,
+            displayPath: LSPTargetResolver.displayPath(for: target.fileURL, containingRepo: nil),
+            line: target.line,
+            endLine: target.endLine,
+            column: target.column
+        )
+    }
+
     func openExternalTargetsAsync(
         _ targets: [ExternalOpenTarget],
         fromAgentChat: Bool = false,
@@ -890,23 +973,7 @@ final class AppStore {
         }
 
         func findOpenProjectContaining(url: URL, hintedRoot: URL?) -> (Project, String)? {
-            var ordered = projects.sorted {
-                LSPURI.canonicalFileURL($0.url).path.count > LSPURI.canonicalFileURL($1.url).path.count
-            }
-            if let hintedRoot, let hinted = findProject(matching: hintedRoot) {
-                ordered.removeAll { $0.id == hinted.id }
-                ordered.insert(hinted, at: 0)
-            } else if let repoRootHint, !repoRootHint.isEmpty,
-                      let hinted = findProject(matching: URL(fileURLWithPath: repoRootHint, isDirectory: true)) {
-                ordered.removeAll { $0.id == hinted.id }
-                ordered.insert(hinted, at: 0)
-            }
-            for candidate in ordered {
-                if let rel = LSPTargetResolver.relativePath(of: url, inside: candidate.url) {
-                    return (candidate, rel)
-                }
-            }
-            return nil
+            self.findOpenProjectContaining(url: url, hintedRoot: hintedRoot, repoRootHint: repoRootHint)
         }
 
         func installProjectOrWorktree(at root: URL) async -> Project {

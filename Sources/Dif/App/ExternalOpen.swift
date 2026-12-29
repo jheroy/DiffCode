@@ -815,7 +815,7 @@ enum ExternalOpenParser {
         return (start, end)
     }
 
-    private static func parsePositiveInt(_ raw: String?) -> Int? {
+    static func parsePositiveInt(_ raw: String?) -> Int? {
         guard let raw, !raw.isEmpty, raw.allSatisfy({ $0.isASCII && $0.isNumber }),
               let value = Int(raw), value >= 1 else {
             return nil

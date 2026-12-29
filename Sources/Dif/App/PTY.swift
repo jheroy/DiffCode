@@ -219,6 +219,51 @@ final class PTYProcess: @unchecked Sendable {
         return group > 0 ? group : nil
     }
 
+    /// Reads the current working directory of `pid` from the kernel without touching the filesystem.
+    static func workingDirectory(of pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.stride)
+        let actual = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size)
+        guard actual == size else { return nil }
+        return withUnsafeBytes(of: &info.pvi_cdir.vip_path) { raw in
+            let maxLen = min(raw.count, Int(MAXPATHLEN))
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return nil }
+            let len = strnlen(base, maxLen)
+            guard len > 0 else { return nil }
+            return String(decoding: raw[0..<len], as: UTF8.self)
+        }
+    }
+
+    /// Current working directories of the foreground process group and login shell, deduplicated in priority order.
+    var workingDirectories: [String] {
+        var dirs: [String] = []
+        if let fg = foregroundGroup, fg != pid {
+            if let fgDir = Self.workingDirectory(of: fg) {
+                dirs.append(fgDir)
+            } else {
+                // `tcgetpgrp` returns a PGID whose leader may have exited; fall back to live PIDs in that group.
+                var pids = [pid_t](repeating: 0, count: 32)
+                let byteCount = pids.withUnsafeMutableBytes { buf in
+                    proc_listpgrppids(fg, buf.baseAddress, Int32(buf.count))
+                }
+                if byteCount > 0 {
+                    let count = min(pids.count, Int(byteCount) / MemoryLayout<pid_t>.stride)
+                    for memberPID in pids[0..<count] where memberPID > 0 && memberPID != pid {
+                        if let dir = Self.workingDirectory(of: memberPID) {
+                            if !dirs.contains(dir) { dirs.append(dir) }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if let shellDir = Self.workingDirectory(of: pid), !dirs.contains(shellDir) {
+            dirs.append(shellDir)
+        }
+        return dirs
+    }
+
     /// Stops reading and gives the terminal up. Whatever still has it open is hung up on by the kernel.
     func close() {
         lock.lock()
