@@ -225,7 +225,7 @@ struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
 
 /// Lightweight sidebar projection for `AgentThreadRecord` so 30Hz streaming updates to turn text,
 /// thinking tokens, or tool outputs never invalidate sidebar views when visible metadata is unchanged.
-struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
+struct SidebarThreadSummary: Identifiable, Hashable, Sendable, ThreadPinSortable {
     let id: UUID
     let title: String
     let origin: AgentThreadOrigin
@@ -242,6 +242,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
     let repoRootPath: String?
     let isRunning: Bool
     let isPinned: Bool
+    let pinnedAt: Date?
     let isArchived: Bool
     let isSettled: Bool
     let hasUnread: Bool
@@ -336,6 +337,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         self.repoRootPath = thread.repoRootPath
         self.isRunning = thread.isRunning
         self.isPinned = thread.isPinned
+        self.pinnedAt = thread.pinnedAt
         self.isArchived = thread.isArchived
         self.isSettled = thread.isSettled
         self.hasUnread = thread.hasUnread
@@ -386,6 +388,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
             && lhs.repoRootPath == rhs.repoRootPath
             && lhs.isRunning == rhs.isRunning
             && lhs.isPinned == rhs.isPinned
+            && lhs.pinnedAt == rhs.pinnedAt
             && lhs.isArchived == rhs.isArchived
             && lhs.isSettled == rhs.isSettled
             && lhs.hasUnread == rhs.hasUnread
@@ -420,6 +423,7 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable {
         hasher.combine(repoRootPath)
         hasher.combine(isRunning)
         hasher.combine(isPinned)
+        hasher.combine(pinnedAt)
         hasher.combine(isArchived)
         hasher.combine(isSettled)
         hasher.combine(hasUnread)
@@ -1139,12 +1143,8 @@ final class AgentWorkspaceViewModel {
             activeSource.append(candidate.thread)
         }
 
-        let sortOrder: (AgentThreadRecord, AgentThreadRecord) -> Bool = { lhs, rhs in
-            if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
-            return lhs.updatedAt > rhs.updatedAt
-        }
-        activeSource.sort(by: sortOrder)
-        settledSource.sort(by: sortOrder)
+        activeSource.sort(by: ThreadSortOrder.standard)
+        settledSource.sort(by: ThreadSortOrder.standard)
 
         var nextChildrenByParent: [UUID: [SidebarChildThreadItem]] = [:]
         func collectChildItems(
@@ -2350,10 +2350,7 @@ final class AgentWorkspaceViewModel {
             }
             return includeArchivedThreads || !thread.isArchived
         }
-        return filtered.sorted { lhs, rhs in
-            if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
-            return lhs.updatedAt > rhs.updatedAt
-        }
+        return filtered.sorted(by: ThreadSortOrder.standard)
     }
 
     var unsettledThreads: [AgentThreadRecord] {
@@ -4706,6 +4703,24 @@ struct AgentWorkspaceView: View {
             Spacer(minLength: 4)
 
             if let thread {
+                if !thread.isNestedChildThread {
+                    Button {
+                        viewModel.onPinThread?(thread.id, !thread.isPinned)
+                    } label: {
+                        Image(systemName: thread.isPinned ? "pin.fill" : "pin")
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(thread.isPinned ? Color.difAccent : Color.difText2)
+                            .frame(width: UI.s(22), height: UI.s(22))
+                            .liquidGlassControl(thread.isPinned ? .accent : .neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(
+                        thread.isPinned
+                            ? L("Unpin Thread", "取消置顶")
+                            : L("Pin Thread", "置顶会话")
+                    )
+                }
+
                 Button {
                     viewModel.onSetThreadSettled?(thread.id, !thread.isSettled)
                 } label: {
@@ -5760,13 +5775,15 @@ struct AgentThreadContextMenuItems: View {
             )
         }
 
-        Button {
-            viewModel.onPinThread?(thread.id, !thread.isPinned)
-        } label: {
-            Label(
-                thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"),
-                systemImage: thread.isPinned ? "pin.slash" : "pin"
-            )
+        if !thread.isNestedChildThread {
+            Button {
+                viewModel.onPinThread?(thread.id, !thread.isPinned)
+            } label: {
+                Label(
+                    thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"),
+                    systemImage: thread.isPinned ? "pin.slash" : "pin"
+                )
+            }
         }
 
         if AgentWorkspaceViewModel.supportsForking(origin: thread.origin), viewModel.onForkThread != nil {
@@ -6053,13 +6070,15 @@ struct AgentThreadActionsMenu: View {
                 )
             }
 
-            Button {
-                viewModel.onPinThread?(thread.id, !thread.isPinned)
-            } label: {
-                Label(
-                    thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"),
-                    systemImage: thread.isPinned ? "pin.slash" : "pin"
-                )
+            if !thread.isNestedChildThread {
+                Button {
+                    viewModel.onPinThread?(thread.id, !thread.isPinned)
+                } label: {
+                    Label(
+                        thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"),
+                        systemImage: thread.isPinned ? "pin.slash" : "pin"
+                    )
+                }
             }
 
             if AgentWorkspaceViewModel.supportsForking(origin: thread.origin), viewModel.onForkThread != nil {

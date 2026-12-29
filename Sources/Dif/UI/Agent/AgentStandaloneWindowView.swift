@@ -1015,6 +1015,7 @@ struct AgentStandaloneWindowView: View {
             } label: {
                 HStack(spacing: 6) {
                     let hasUnsent = viewModel.sidebarThreadIDsWithUnsentDraft.contains(item.id)
+                    let hasPriorityLeadingStatus = item.pendingInputKind != nil || item.isRunning || hasUnsent || item.hasUnread
                     if let pendingInput = item.pendingInputKind {
                         AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
                     } else if item.isRunning {
@@ -1038,11 +1039,19 @@ struct AgentStandaloneWindowView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(item.title)
-                            .font(.ui(size: 11.5, weight: isHighlighted ? .semibold : .medium))
-                            .foregroundStyle(settled && !isHighlighted ? Color.difText2 : Color.difText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        HStack(spacing: 4) {
+                            Text(item.title)
+                                .font(.ui(size: 11.5, weight: isHighlighted ? .semibold : .medium))
+                                .foregroundStyle(settled && !isHighlighted ? Color.difText2 : Color.difText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if item.isPinned && hasPriorityLeadingStatus {
+                                Image(systemName: "pin.fill")
+                                    .font(.ui(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(Color.difAccent)
+                                    .fixedSize()
+                            }
+                        }
 
                         HStack(spacing: 5) {
                             if let worktreePath = item.worktreePath, !worktreePath.isEmpty {
@@ -1096,16 +1105,28 @@ struct AgentStandaloneWindowView: View {
             }
 
             if isHovering || isSelected {
-                Button {
-                    viewModel.onSetThreadSettled?(item.id, !settled)
-                } label: {
-                    Image(systemName: settled ? "arrow.uturn.backward.circle" : "checkmark.circle")
-                        .font(.ui(size: 11))
-                        .foregroundStyle(settled ? Color.difText2 : Color.difAdded)
+                HStack(spacing: 4) {
+                    Button {
+                        viewModel.onPinThread?(item.id, !item.isPinned)
+                    } label: {
+                        Image(systemName: item.isPinned ? "pin.fill" : "pin")
+                            .font(.ui(size: 10.5))
+                            .foregroundStyle(item.isPinned ? Color.difAccent : Color.difText2)
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(item.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"))
+
+                    Button {
+                        viewModel.onSetThreadSettled?(item.id, !settled)
+                    } label: {
+                        Image(systemName: settled ? "arrow.uturn.backward.circle" : "checkmark.circle")
+                            .font(.ui(size: 11))
+                            .foregroundStyle(settled ? Color.difText2 : Color.difAdded)
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(settled ? L("Reopen as Active", "重新标记为待处理") : L("Settle Thread", "标记为已收尾"))
                 }
-                .buttonStyle(.plain)
                 .padding(.trailing, 7)
-                .difHelp(settled ? L("Reopen as Active", "重新标记为待处理") : L("Settle Thread", "标记为已收尾"))
             }
         }
         .sidebarThreadRowChrome(
@@ -1539,6 +1560,20 @@ struct AgentStandaloneWindowView: View {
             GlassGroup(spacing: 5) {
                 HStack(spacing: 6) {
                     if let thread {
+                        if !thread.isNestedChildThread {
+                            Button {
+                                viewModel.onPinThread?(thread.id, !thread.isPinned)
+                            } label: {
+                                Image(systemName: thread.isPinned ? "pin.fill" : "pin")
+                                    .font(.ui(size: 10.5, weight: .medium))
+                                    .foregroundStyle(thread.isPinned ? Color.difAccent : Color.difText2)
+                                    .frame(width: UI.s(22), height: UI.s(22))
+                                    .liquidGlassControl(thread.isPinned ? .accent : .neutral, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"))
+                        }
+
                         Button {
                             viewModel.onSetThreadSettled?(thread.id, !thread.isSettled)
                         } label: {

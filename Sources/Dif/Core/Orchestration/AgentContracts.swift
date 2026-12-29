@@ -3175,6 +3175,7 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
               l.isRunning == r.isRunning,
               l.hasUnread == r.hasUnread,
               l.isPinned == r.isPinned,
+              l.pinnedAt == r.pinnedAt,
               l.isArchived == r.isArchived,
               l.hasCustomTitle == r.hasCustomTitle,
               l.titleNeedsRefinement == r.titleNeedsRefinement,
@@ -3239,8 +3240,63 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
     }
 }
 
+/// Conformance for thread projections that participate in pinned-first ordering.
+protocol ThreadPinSortable {
+    var id: UUID { get }
+    var isPinned: Bool { get }
+    var pinnedAt: Date? { get }
+    var updatedAt: Date { get }
+}
+
+extension ThreadPinSortable {
+    var pinSortKey: ThreadSortOrder.PinKey? {
+        isPinned ? ThreadSortOrder.PinKey(date: pinnedAt ?? updatedAt, id: id.uuidString) : nil
+    }
+}
+
+/// Shared ordering helper ensuring pinned threads always appear before unpinned threads
+/// and are strictly ordered by pin order (earliest pinned first), while unpinned threads
+/// keep their existing ordering comparator.
+enum ThreadSortOrder {
+    struct PinKey: Comparable, Sendable {
+        let date: Date
+        let id: String
+
+        static func < (lhs: PinKey, rhs: PinKey) -> Bool {
+            if lhs.date != rhs.date { return lhs.date < rhs.date }
+            return lhs.id < rhs.id
+        }
+    }
+
+    static func areInOrder(
+        lhsPin: PinKey?,
+        rhsPin: PinKey?,
+        unpinnedComparator: () -> Bool
+    ) -> Bool {
+        switch (lhsPin, rhsPin) {
+        case let (l?, r?):
+            return l < r
+        case (_?, nil):
+            return true
+        case (nil, _?):
+            return false
+        case (nil, nil):
+            return unpinnedComparator()
+        }
+    }
+
+    static func standard<T: ThreadPinSortable>(_ lhs: T, _ rhs: T) -> Bool {
+        areInOrder(lhsPin: lhs.pinSortKey, rhsPin: rhs.pinSortKey) {
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+    }
+}
+
 /// Persistent thread aggregate combining provider session state, turns, queue, and DiffCode project/worktree links.
-struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
+struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable, ThreadPinSortable {
     var id: UUID = UUID()
     var title: String
     var origin: AgentThreadOrigin = .chat
@@ -3266,6 +3322,9 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var turns: [AgentTurnRecord] = []
     var queuedMessages: [QueuedThreadMessage] = []
     var isPinned: Bool = false
+    /// Timestamp when this thread was pinned; pinned threads are ordered strictly ascending by `pinnedAt`
+    /// (earliest pinned first), unaffected by subsequent message/activity updates.
+    var pinnedAt: Date? = nil
     var isArchived: Bool = false
     var hasUnread: Bool = false
     var isRunning: Bool = false
@@ -3814,6 +3873,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case turns
         case queuedMessages
         case isPinned
+        case pinnedAt
         case isArchived
         case hasUnread
         case isRunning
@@ -4220,6 +4280,7 @@ extension AgentThreadRecord {
         turns = try container.decodeIfPresent([AgentTurnRecord].self, forKey: .turns) ?? []
         queuedMessages = try container.decodeIfPresent([QueuedThreadMessage].self, forKey: .queuedMessages) ?? []
         isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        pinnedAt = try container.decodeIfPresent(Date.self, forKey: .pinnedAt)
         isArchived = try container.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
         hasUnread = try container.decodeIfPresent(Bool.self, forKey: .hasUnread) ?? false
         isRunning = try container.decodeIfPresent(Bool.self, forKey: .isRunning) ?? false

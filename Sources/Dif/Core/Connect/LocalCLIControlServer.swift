@@ -1155,6 +1155,9 @@ actor LocalCLIControlServer {
             "updatedAt": .string(ConnectAuthService.isoString(thread.updatedAt)),
         ]
         if let pid = thread.projectID { obj["projectID"] = .string(pid.uuidString) }
+        if thread.isPinned {
+            obj["pinnedAt"] = .string(ConnectAuthService.isoString(thread.pinnedAt ?? thread.updatedAt))
+        }
         if let root = thread.repoRootPath { obj["repoRootPath"] = .string(root) }
         if let wt = thread.worktreePath { obj["worktreePath"] = .string(wt) }
         if let branch = thread.branch { obj["branch"] = .string(branch) }

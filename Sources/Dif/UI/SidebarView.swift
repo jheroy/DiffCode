@@ -976,10 +976,7 @@ struct SidebarView: View {
         let (byID, byPath) = projectLookup(for: projects)
         let active = threads
             .filter { !$0.isSettled && !$0.isArchived && !$0.isNestedChildThread }
-            .sorted { lhs, rhs in
-                if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
-                return lhs.updatedAt > rhs.updatedAt
-            }
+            .sorted(by: ThreadSortOrder.standard)
 
         var grouped: [UUID: [AgentThreadRecord]] = [:]
         for thread in active {
@@ -1012,10 +1009,7 @@ struct SidebarView: View {
         return threads
             .filter { !$0.isSettled && !$0.isArchived && !$0.isNestedChildThread }
             .filter { owningProject(for: $0, byID: byID, byPath: byPath) == nil }
-            .sorted { lhs, rhs in
-                if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
-                return lhs.updatedAt > rhs.updatedAt
-            }
+            .sorted(by: ThreadSortOrder.standard)
     }
 
     static func unlinkedActiveThreadSummaries(
@@ -2066,7 +2060,7 @@ enum SidebarForkTree {
         }
 
         struct SubtreeMetrics {
-            var hasPinned: Bool
+            var earliestPin: ThreadSortOrder.PinKey?
             var maxUpdatedAt: Date
             var descendantCount: Int
         }
@@ -2074,13 +2068,15 @@ enum SidebarForkTree {
         func metrics(for thread: SidebarThreadSummary) -> SubtreeMetrics {
             if let cached = metricsCache[thread.id] { return cached }
             var result = SubtreeMetrics(
-                hasPinned: thread.isPinned,
+                earliestPin: thread.pinSortKey,
                 maxUpdatedAt: thread.updatedAt,
                 descendantCount: 0
             )
             for child in childrenByParent[thread.id] ?? [] {
                 let cm = metrics(for: child)
-                if cm.hasPinned { result.hasPinned = true }
+                if let childPin = cm.earliestPin, result.earliestPin.map({ childPin < $0 }) ?? true {
+                    result.earliestPin = childPin
+                }
                 if cm.maxUpdatedAt > result.maxUpdatedAt { result.maxUpdatedAt = cm.maxUpdatedAt }
                 result.descendantCount += 1 + cm.descendantCount
             }
@@ -2091,18 +2087,22 @@ enum SidebarForkTree {
         roots.sort { lhs, rhs in
             let lm = metrics(for: lhs)
             let rm = metrics(for: rhs)
-            if lm.hasPinned != rm.hasPinned { return lm.hasPinned && !rm.hasPinned }
-            if lm.maxUpdatedAt != rm.maxUpdatedAt { return lm.maxUpdatedAt > rm.maxUpdatedAt }
-            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-            return lhs.id.uuidString < rhs.id.uuidString
+            return ThreadSortOrder.areInOrder(lhsPin: lm.earliestPin, rhsPin: rm.earliestPin) {
+                if lm.maxUpdatedAt != rm.maxUpdatedAt { return lm.maxUpdatedAt > rm.maxUpdatedAt }
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
         }
 
         for (parentID, rawChildren) in childrenByParent {
             childrenByParent[parentID] = rawChildren.sorted { lhs, rhs in
-                if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
-                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
-                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-                return lhs.id.uuidString < rhs.id.uuidString
+                let lm = metrics(for: lhs)
+                let rm = metrics(for: rhs)
+                return ThreadSortOrder.areInOrder(lhsPin: lm.earliestPin, rhsPin: rm.earliestPin) {
+                    if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                    if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                    return lhs.id.uuidString < rhs.id.uuidString
+                }
             }
         }
 
@@ -2694,9 +2694,10 @@ private struct SidebarActiveThreadRow: View {
                 )
             }
 
+            let leadingStatus = resolvedLeadingStatus(hasUnsentDraft: hasUnsentDraft)
             HStack(spacing: 4) {
                 HStack(spacing: 5.5) {
-                    statusIndicator(hasUnsentDraft: hasUnsentDraft)
+                    statusIndicator(for: leadingStatus)
                         .frame(width: UI.s(14), height: UI.s(14))
                         .fixedSize()
                         .layoutPriority(2)
@@ -2723,6 +2724,15 @@ private struct SidebarActiveThreadRow: View {
                             .fixedSize()
                             .layoutPriority(2)
                             .help(L("Has unsent draft input", "有未发送的草稿内容"))
+                    }
+
+                    if current.isPinned && leadingStatus.overridesPinIcon {
+                        Image(systemName: "pin.fill")
+                            .font(.ui(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                            .fixedSize()
+                            .layoutPriority(2)
+                            .help(L("Pinned Thread", "已置顶会话"))
                     }
                 }
                 .padding(.vertical, 4)
@@ -2768,6 +2778,14 @@ private struct SidebarActiveThreadRow: View {
 
                 if hovering {
                     HStack(spacing: 1) {
+                        SidebarRowIconButton(
+                            symbol: current.isPinned ? "pin.fill" : "pin",
+                            size: 10.5,
+                            tint: current.isPinned ? .difAccent : .difText2,
+                            help: current.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话")
+                        ) {
+                            store.agentWorkspace.onPinThread?(current.id, !current.isPinned)
+                        }
                         SidebarRowIconButton(
                             symbol: "doc.on.doc",
                             size: 10.5,
@@ -2951,41 +2969,73 @@ private struct SidebarActiveThreadRow: View {
         return menu
     }
 
-    @ViewBuilder
-    private func statusIndicator(hasUnsentDraft: Bool) -> some View {
+    private enum LeadingStatus {
+        case pendingInput(AgentThreadPendingInputKind)
+        case running
+        case unsentDraft
+        case waiting
+        case unread
+        case pinned
+        case review
+        case grouping
+        case idle
+
+        var overridesPinIcon: Bool {
+            switch self {
+            case .pendingInput, .running, .unsentDraft, .waiting, .unread: true
+            case .pinned, .review, .grouping, .idle: false
+            }
+        }
+    }
+
+    private func resolvedLeadingStatus(hasUnsentDraft: Bool) -> LeadingStatus {
         let current = thread
-        if let pendingInput = current.pendingInputKind {
+        if let pendingInput = current.pendingInputKind { return .pendingInput(pendingInput) }
+        if current.isRunning { return .running }
+        if hasUnsentDraft { return .unsentDraft }
+        if isWaiting { return .waiting }
+        if current.hasUnread { return .unread }
+        if current.isPinned { return .pinned }
+        if current.origin == .review { return .review }
+        if current.origin == .grouping { return .grouping }
+        return .idle
+    }
+
+    @ViewBuilder
+    private func statusIndicator(for status: LeadingStatus) -> some View {
+        switch status {
+        case .pendingInput(let pendingInput):
             AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
-        } else if current.isRunning {
+        case .running:
             AlmaWorkingDotGrid(
-                phase: current.dotIndicatorPhase,
-                tint: Self.runningDotTint(for: current.runStallLevel)
+                phase: thread.dotIndicatorPhase,
+                tint: Self.runningDotTint(for: thread.runStallLevel)
             )
-        } else if hasUnsentDraft {
+        case .unsentDraft:
             Image(systemName: "square.and.pencil")
                 .font(.ui(size: 10.5, weight: .semibold))
                 .foregroundStyle(Color.orange)
-        } else if isWaiting {
+        case .waiting:
             Image(systemName: "hand.raised.fill")
                 .font(.ui(size: 10))
                 .foregroundStyle(Color.orange)
-        } else if current.hasUnread {
+        case .unread:
             Circle()
                 .fill(Color.difAccent)
                 .frame(width: 6.5, height: 6.5)
-        } else if current.isPinned {
+        case .pinned:
             Image(systemName: "pin.fill")
                 .font(.ui(size: 9.5))
                 .foregroundStyle(Color.difAccent)
-        } else if current.origin == .review {
+        case .review:
             Image(systemName: "doc.text.magnifyingglass")
                 .font(.ui(size: 10, weight: .semibold))
                 .foregroundStyle(Color.difAccent)
-        } else if current.origin == .grouping {
+        case .grouping:
             Image(systemName: "rectangle.3.group")
                 .font(.ui(size: 10, weight: .semibold))
                 .foregroundStyle(Color.difAccent)
-        } else {
+        case .idle:
             Image(systemName: "bubble.left")
                 .font(.ui(size: 10))
                 .foregroundStyle(Color.difText3)
@@ -3836,11 +3886,19 @@ private struct SidebarSettledThreadRow: View {
                 .layoutPriority(2)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(thread.title)
-                        .font(.ui(size: 12, weight: isHighlighted ? .semibold : .medium))
-                        .foregroundStyle(isHighlighted ? Color.difText : Color.difText2)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    HStack(spacing: 4) {
+                        if thread.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.ui(size: 8.5, weight: .semibold))
+                                .foregroundStyle(Color.difAccent)
+                                .fixedSize()
+                        }
+                        Text(thread.title)
+                            .font(.ui(size: 12, weight: isHighlighted ? .semibold : .medium))
+                            .foregroundStyle(isHighlighted ? Color.difText : Color.difText2)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
 
                     if subtitleSpec.hasContent {
                         SidebarSettledSubtitleText(
@@ -3893,6 +3951,14 @@ private struct SidebarSettledThreadRow: View {
 
             if !isBatchContext && hovering {
                 HStack(spacing: 1) {
+                    SidebarRowIconButton(
+                        symbol: thread.isPinned ? "pin.fill" : "pin",
+                        size: 10.5,
+                        tint: thread.isPinned ? .difAccent : .difText2,
+                        help: thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话")
+                    ) {
+                        store.agentWorkspace.onPinThread?(thread.id, !thread.isPinned)
+                    }
                     SidebarRowIconButton(
                         symbol: "doc.on.doc",
                         size: 10.5,
@@ -3983,6 +4049,9 @@ private struct SidebarSettledThreadRow: View {
             })
             menu.addItem(SidebarMenuBuilder.item(L("Reopen as Active", "重新标记为待处理")) {
                 store.agentWorkspace.onSetThreadSettled?(thread.id, false)
+            })
+            menu.addItem(SidebarMenuBuilder.item(thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话")) {
+                store.agentWorkspace.onPinThread?(thread.id, !thread.isPinned)
             })
             menu.addItem(.separator())
             menu.addItem(SidebarMenuBuilder.item(L("Delete Thread…", "删除会话…")) {

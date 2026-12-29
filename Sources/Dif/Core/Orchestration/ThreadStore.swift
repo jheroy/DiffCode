@@ -17,7 +17,7 @@ enum ThreadStoreError: Error, LocalizedError, Equatable, Sendable {
 
 /// Lightweight metadata entry persisted in `index.json` for fast thread list hydration, sidebar rendering,
 /// Relay reconciliation, and maintenance filtering without decoding full `<uuid>.json` conversation payloads.
-struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
+struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable, ThreadPinSortable {
     static let currentSchemaVersion = 3
 
     var schemaVersion: Int?
@@ -39,6 +39,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
     var hasCustomTitle: Bool?
     var titleNeedsRefinement: Bool?
     var isPinned: Bool
+    var pinnedAt: Date?
     var isArchived: Bool
     var hasUnread: Bool
     var isRunning: Bool
@@ -120,6 +121,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.hasCustomTitle = record.hasCustomTitle
         self.titleNeedsRefinement = record.titleNeedsRefinement
         self.isPinned = record.isPinned
+        self.pinnedAt = record.pinnedAt
         self.isArchived = record.isArchived
         self.hasUnread = record.hasUnread
         self.isRunning = record.isRunning
@@ -217,6 +219,7 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             || hasCustomTitle != other.hasCustomTitle
             || titleNeedsRefinement != other.titleNeedsRefinement
             || isPinned != other.isPinned
+            || pinnedAt != other.pinnedAt
             || isArchived != other.isArchived
             || hasUnread != other.hasUnread
             || isRunning != other.isRunning
@@ -302,6 +305,7 @@ extension AgentThreadRecord {
             turns: [],
             queuedMessages: [],
             isPinned: entry.isPinned,
+            pinnedAt: entry.pinnedAt,
             isArchived: entry.isArchived,
             hasUnread: entry.hasUnread,
             isRunning: entry.isRunning,
@@ -519,7 +523,7 @@ actor ThreadStore {
                 results.append(record)
             }
         }
-        return results.sorted(by: Self.sortOrder)
+        return results.sorted(by: ThreadSortOrder.standard)
     }
 
     func listActive(projectID: UUID? = nil, worktreePath: String? = nil) -> [AgentThreadRecord] {
@@ -550,7 +554,7 @@ actor ThreadStore {
                 results.append(record)
             }
         }
-        return results.sorted(by: Self.sortOrder)
+        return results.sorted(by: ThreadSortOrder.standard)
     }
 
     func listPinned(projectID: UUID? = nil, worktreePath: String? = nil) -> [AgentThreadRecord] {
@@ -577,7 +581,7 @@ actor ThreadStore {
                 }
                 return true
             }
-            .sorted(by: Self.indexSortOrder)
+            .sorted(by: ThreadSortOrder.standard)
     }
 
     /// Returns lightweight index entries without decoding any `<uuid>.json` conversation payload from disk.
@@ -642,7 +646,7 @@ actor ThreadStore {
         ensureSearchIndexUpToDate()
         let entries = indexByID.values
             .filter { includeChildThreads || !$0.origin.isChildThread }
-            .sorted(by: Self.indexSortOrder)
+            .sorted(by: ThreadSortOrder.standard)
         return (entries, searchDocumentsByID)
     }
 
@@ -787,9 +791,15 @@ actor ThreadStore {
             throw ThreadStoreError.cannotPersistUnhydratedStub(record.id)
         }
         ensureIndexLoaded()
+        let previousEntry = indexByID[record.id]
+        var record = record
+        if record.isPinned && record.pinnedAt == nil {
+            record.pinnedAt = Self.normalizedLegacyPinnedAt(
+                from: previousEntry?.pinnedAt ?? previousEntry?.updatedAt ?? record.updatedAt
+            )
+        }
         let isCompressed = try persistRecordData(record)
 
-        let previousEntry = indexByID[record.id]
         let cleanedFlag = Self.resolvedIntermediateFilesCleaned(for: record, previous: previousEntry)
         let providerArchivedFlag = Self.resolvedProviderConversationArchived(for: record, previous: previousEntry)
         dirtyRecordIDs.remove(record.id)
@@ -832,6 +842,7 @@ actor ThreadStore {
         _ body: @Sendable (inout AgentThreadRecord) throws -> Result
     ) throws -> (record: AgentThreadRecord, result: Result)? {
         guard var record = loadRecord(id: id) else { return nil }
+        freezeLegacyPinnedAtIfNeeded(&record)
         let result = try body(&record)
         try persistMutatedRecord(record, persistPolicy: persistPolicy)
         return (record, result)
@@ -844,13 +855,27 @@ actor ThreadStore {
         persistPolicy: PersistencePolicy = .immediate,
         _ body: @Sendable (inout AgentThreadRecord) throws -> (changed: Bool, result: Result)
     ) throws -> (record: AgentThreadRecord, changed: Bool, result: Result)? {
-        guard var record = loadRecord(id: id) else { return nil }
+        guard let originalRecord = loadRecord(id: id) else { return nil }
+        var record = originalRecord
+        freezeLegacyPinnedAtIfNeeded(&record)
         let outcome = try body(&record)
         guard outcome.changed else {
-            return (record, false, outcome.result)
+            return (originalRecord, false, outcome.result)
         }
         try persistMutatedRecord(record, persistPolicy: persistPolicy)
         return (record, true, outcome.result)
+    }
+
+    private func freezeLegacyPinnedAtIfNeeded(_ record: inout AgentThreadRecord) {
+        guard record.isPinned, record.pinnedAt == nil else { return }
+        let previousEntry = indexByID[record.id]
+        record.pinnedAt = Self.normalizedLegacyPinnedAt(
+            from: previousEntry?.pinnedAt ?? previousEntry?.updatedAt ?? record.updatedAt
+        )
+    }
+
+    private static func normalizedLegacyPinnedAt(from date: Date) -> Date {
+        Date(timeIntervalSince1970: floor(date.timeIntervalSince1970))
     }
 
     private func persistMutatedRecord(
@@ -1031,8 +1056,32 @@ actor ThreadStore {
     @discardableResult
     func pin(id: UUID, pinned: Bool) throws -> AgentThreadRecord? {
         guard var record = loadRecord(id: id) else { return nil }
-        record.isPinned = pinned
-        record.updatedAt = Date()
+        if pinned {
+            if record.isPinned {
+                if record.pinnedAt != nil {
+                    return record
+                }
+                freezeLegacyPinnedAtIfNeeded(&record)
+                try save(record)
+                return record
+            }
+            let nowSec = floor(Date().timeIntervalSince1970)
+            let maxExistingPinnedSec = indexByID.values
+                .filter { $0.isPinned && $0.id != id }
+                .map { floor(($0.pinnedAt ?? $0.updatedAt).timeIntervalSince1970) }
+                .max()
+            // ISO-8601 JSON encoding persists whole-second timestamps, so step by 1s
+            // to guarantee strict, lossless pin ordering across rapid pins and reloads.
+            let assignedSec = maxExistingPinnedSec.map { max(nowSec, $0 + 1.0) } ?? nowSec
+            record.isPinned = true
+            record.pinnedAt = Date(timeIntervalSince1970: assignedSec)
+        } else {
+            guard record.isPinned || record.pinnedAt != nil else {
+                return record
+            }
+            record.isPinned = false
+            record.pinnedAt = nil
+        }
         try save(record)
         return record
     }
@@ -1508,7 +1557,7 @@ actor ThreadStore {
 
     private func persistIndex() throws {
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-        let sortedEntries = indexByID.values.sorted(by: Self.indexSortOrder)
+        let sortedEntries = indexByID.values.sorted(by: ThreadSortOrder.standard)
         let data = try encoder.encode(IndexEnvelope(entries: sortedEntries))
         try data.write(to: indexFileURL, options: .atomic)
     }
@@ -1531,18 +1580,6 @@ actor ThreadStore {
 
     private static func normalizePath(_ path: String) -> String {
         CanonicalPathCache.resolve(path)
-    }
-
-    private static func indexSortOrder(_ lhs: ThreadIndexEntry, _ rhs: ThreadIndexEntry) -> Bool {
-        if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
-        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-        return lhs.id.uuidString < rhs.id.uuidString
-    }
-
-    private static func sortOrder(_ lhs: AgentThreadRecord, _ rhs: AgentThreadRecord) -> Bool {
-        if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
-        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-        return lhs.id.uuidString < rhs.id.uuidString
     }
 
     private static func mapLegacyTurnStatus(_ status: AgentConversationStatus) -> AgentTurnStatus {

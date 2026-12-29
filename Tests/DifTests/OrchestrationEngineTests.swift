@@ -3784,6 +3784,7 @@ final class OrchestrationEngineTests: XCTestCase {
             ("turns", { $0.turns[0].providerTurnID = "changed-turn-id" }),
             ("queuedMessages", { $0.queuedMessages = [QueuedThreadMessage(text: "q")] }),
             ("isPinned", { $0.isPinned = true }),
+            ("pinnedAt", { $0.pinnedAt = Date(timeIntervalSince1970: 54) }),
             ("isArchived", { $0.isArchived = true }),
             ("hasUnread", { $0.hasUnread = true }),
             ("isRunning", { $0.isRunning = true }),

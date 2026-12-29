@@ -7016,6 +7016,7 @@ actor EffectRPCRouter {
             settledAt: entry.settledAt,
             unsettledAt: entry.unsettledAt,
             isPinned: entry.isPinned,
+            pinnedAt: entry.pinnedAt,
             updatedAt: entry.updatedAt
         )
 
@@ -7133,6 +7134,7 @@ actor EffectRPCRouter {
             settledAt: thread.settledAt,
             unsettledAt: thread.unsettledAt,
             isPinned: thread.isPinned,
+            pinnedAt: thread.pinnedAt,
             updatedAt: thread.updatedAt
         )
     }
@@ -7143,6 +7145,7 @@ actor EffectRPCRouter {
         settledAt: Date?,
         unsettledAt: Date?,
         isPinned: Bool,
+        pinnedAt: Date?,
         updatedAt: Date
     ) -> (
         settledOverride: JSONValue,
@@ -7163,8 +7166,8 @@ actor EffectRPCRouter {
             settledAtJSON = .null
         }
         let unsettledAtJSON: JSONValue = unsettledAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null
-        let pinnedAt: JSONValue = isPinned ? .string(ConnectAuthService.isoString(updatedAt)) : .null
-        return (settledOverride, settledAtJSON, unsettledAtJSON, pinnedAt)
+        let pinnedAtJSON: JSONValue = isPinned ? .string(ConnectAuthService.isoString(pinnedAt ?? updatedAt)) : .null
+        return (settledOverride, settledAtJSON, unsettledAtJSON, pinnedAtJSON)
     }
 
     private func wireModelSelectionJSON(_ selection: ModelSelection, instanceID: String) -> JSONValue {

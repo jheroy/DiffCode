@@ -298,13 +298,7 @@ enum ThreadSearchEngine {
                 if lhs.entry.isSettled != rhs.entry.isSettled {
                     return !lhs.entry.isSettled && rhs.entry.isSettled
                 }
-                if lhs.entry.isPinned != rhs.entry.isPinned {
-                    return lhs.entry.isPinned && !rhs.entry.isPinned
-                }
-                if lhs.entry.updatedAt != rhs.entry.updatedAt {
-                    return lhs.entry.updatedAt > rhs.entry.updatedAt
-                }
-                return lhs.entry.id.uuidString < rhs.entry.id.uuidString
+                return ThreadSortOrder.standard(lhs.entry, rhs.entry)
             }
             return sorted.prefix(limit).map { input in
                 makeFallbackCandidate(from: input, matchSource: .none, titleHighlights: [], score: 0)
