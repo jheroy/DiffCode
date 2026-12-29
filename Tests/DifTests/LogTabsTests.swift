@@ -440,6 +440,256 @@ final class LogTabsTests: XCTestCase {
     }
 
     @MainActor
+    func testSwitchingToLogTabAfterRebaseReloadsStaleCommitsImmediately() async throws {
+        try await withIsolatedStore { store, _ in
+            let project = Project(url: root)
+            project.tab = .log
+            store.projects = [project]
+            store.selectedProjectID = project.id
+            store.listVisible = true
+
+            store.loadActiveLogTab(for: project)
+            try await waitUntil { !project.isLoadingLog && project.commits.count == 5 }
+            let baseCommit = try XCTUnwrap(project.commits.first { $0.subject.hasPrefix("c4 ") })
+            project.setCommitSelection(primary: baseCommit.id, ids: [baseCommit.id])
+
+            // Create a feature branch at c4, advance main with c6, then switch to feature and rebase onto main
+            // while the user is on the Changes tab.
+            try git("checkout", "-q", "-b", "feature-rebase", baseCommit.hash)
+            try write("feature.txt", "feat 1\n")
+            try git("add", "feature.txt")
+            try commit(by: alice, message: "c6-feat feature work", date: "2026-01-06T10:00:00Z")
+
+            project.tab = .log
+            project.reloadLogAfterGitChange()
+            try await waitUntil { !project.isLoadingLog && project.commits.first?.subject == "c6-feat feature work" }
+            let preRebaseTopHash = try XCTUnwrap(project.commits.first?.hash)
+            project.setCommitSelection(primary: baseCommit.id, ids: [baseCommit.id])
+
+            // Switch away to Changes tab, perform rebase onto main, notify store via afterBranchesChanged.
+            project.tab = .changes
+            try git("rebase", "-q", "main")
+            store.afterBranchesChanged(project)
+            XCTAssertTrue(project.logStale)
+            // Snapshot must preserve logStale so tab switching never drops it.
+            XCTAssertTrue(project.liveLogTabSnapshot(for: project.activeLogTabID).isStale)
+
+            // Switching to Log tab must immediately reload the rebased commits without needing select(project).
+            let revealBefore = project.logRevealToken
+            store.setTab(.log)
+            try await waitUntil { !project.isLoadingLog && project.commits.count == 6 }
+
+            let postRebaseTop = try XCTUnwrap(project.commits.first)
+            XCTAssertEqual(postRebaseTop.subject, "c6-feat feature work")
+            XCTAssertNotEqual(postRebaseTop.hash, preRebaseTopHash)
+            XCTAssertEqual(project.commits[1].subject, "c5 alice bump v")
+            XCTAssertFalse(project.commits.contains(where: { $0.hash == preRebaseTopHash }))
+            XCTAssertEqual(project.selectedCommitID, baseCommit.id)
+            XCTAssertEqual(project.logRevealToken, revealBefore)
+            XCTAssertFalse(project.logStale)
+        }
+    }
+
+    @MainActor
+    func testRebaseWhileOnLogTabDropsRewrittenSelectionWithoutResurrectingOrphanCommit() async throws {
+        try await withIsolatedStore { store, _ in
+            let project = Project(url: root)
+            project.tab = .log
+            store.projects = [project]
+            store.selectedProjectID = project.id
+            store.listVisible = true
+
+            store.loadActiveLogTab(for: project)
+            try await waitUntil { !project.isLoadingLog && project.commits.count == 5 }
+            let c4 = try XCTUnwrap(project.commits.first { $0.subject.hasPrefix("c4 ") })
+
+            try git("checkout", "-q", "-b", "feature-orphan-check", c4.hash)
+            try write("orphan.txt", "before rebase\n")
+            try git("add", "orphan.txt")
+            try commit(by: alice, message: "c6-orphan feature commit", date: "2026-01-06T12:00:00Z")
+
+            project.reloadLogAfterGitChange()
+            try await waitUntil { !project.isLoadingLog && project.commits.first?.subject == "c6-orphan feature commit" }
+            let preRebaseHash = try XCTUnwrap(project.commits.first?.hash)
+            project.setCommitSelection(primary: preRebaseHash, ids: [preRebaseHash])
+
+            // Rebase onto main: preRebaseHash is rewritten into a new commit hash.
+            try git("rebase", "-q", "main")
+            store.afterBranchesChanged(project)
+            try await waitUntil { !project.isLoadingLog && project.commits.first?.hash != preRebaseHash && project.commits.count == 6 }
+
+            XCTAssertEqual(project.commits.first?.subject, "c6-orphan feature commit")
+            XCTAssertEqual(project.commits[1].subject, "c5 alice bump v")
+            // Orphaned pre-rebase commit must NOT be resurrected into the commit list.
+            XCTAssertFalse(project.commits.contains(where: { $0.hash == preRebaseHash }))
+            XCTAssertNil(project.selectedCommitID)
+            XCTAssertTrue(project.selectedCommitIDs.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testAfterBranchesChangedPropagatesLogReloadToSiblingWorktree() async throws {
+        try await withIsolatedStore { store, _ in
+            let worktreeURL = fm.temporaryDirectory.appendingPathComponent("dif-log-tabs-wt-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: worktreeURL) }
+
+            try git("worktree", "add", "-q", "-b", "wt-branch", worktreeURL.path, "main")
+
+            let mainProject = Project(url: root)
+            let wtProject = Project(url: worktreeURL)
+            wtProject.worktreeOf = mainProject.id
+            mainProject.tab = .changes
+            wtProject.tab = .log
+            store.projects = [mainProject, wtProject]
+            store.selectedProjectID = wtProject.id
+            store.listVisible = true
+
+            store.loadActiveLogTab(for: wtProject)
+            try await waitUntil { !wtProject.isLoadingLog && wtProject.commits.count == 5 }
+            XCTAssertTrue(wtProject.commits.first?.refs.contains(where: { $0.contains("refs/heads/main") }) == true)
+
+            // Advance main branch in mainProject and call afterBranchesChanged(mainProject).
+            try write("main-update.txt", "updated on main\n")
+            try git("add", "main-update.txt")
+            try commit(by: bob, message: "c6 main advanced", date: "2026-01-06T15:00:00Z")
+
+            store.afterBranchesChanged(mainProject)
+            try await waitUntil {
+                !wtProject.isLoadingLog
+                    && wtProject.commits.first?.refs.contains(where: { $0.contains("refs/heads/main") }) == false
+            }
+
+            // Sibling worktree's Log tab must have refreshed its branch badges immediately.
+            XCTAssertFalse(wtProject.commits.first?.refs.contains(where: { $0.contains("refs/heads/main") }) ?? true)
+            XCTAssertFalse(wtProject.logStale)
+        }
+    }
+
+    @MainActor
+    func testPaginationLoadLogDoesNotClearExistingLogStale() async throws {
+        try await withIsolatedStore { store, _ in
+            let project = Project(url: root)
+            project.tab = .log
+            store.projects = [project]
+            store.selectedProjectID = project.id
+
+            store.loadActiveLogTab(for: project)
+            try await waitUntil { !project.isLoadingLog && project.commits.count == 5 }
+
+            // Mark stale before paginating (reset: false): pagination must preserve logStale and tab isStale.
+            project.markLogStale()
+            XCTAssertTrue(project.logStale)
+            project.loadLog(reset: false)
+            try await waitUntil { !project.isLoadingLog }
+
+            XCTAssertTrue(project.logStale)
+            XCTAssertTrue(project.liveLogTabSnapshot(for: project.activeLogTabID).isStale)
+            XCTAssertTrue(project.logTabs.first(where: { $0.id == project.activeLogTabID })?.isStale == true)
+        }
+    }
+
+    @MainActor
+    func testRebaseClearsStaleCommitDetailsForRewrittenAndShrunkMultiSelection() async throws {
+        try await withIsolatedStore { store, _ in
+            let project = Project(url: root)
+            project.tab = .log
+            store.projects = [project]
+            store.selectedProjectID = project.id
+            store.listVisible = true
+
+            store.loadActiveLogTab(for: project)
+            try await waitUntil { !project.isLoadingLog && project.commits.count == 5 }
+            let c4 = try XCTUnwrap(project.commits.first { $0.subject.hasPrefix("c4 ") })
+
+            // Create feature commit on top of c4, load its commit details (files + body), then rebase onto main.
+            try git("checkout", "-q", "-b", "feature-details-clear", c4.hash)
+            try write("details.txt", "before rebase\n")
+            try git("add", "details.txt")
+            try commit(by: alice, message: "c6-details feature commit", date: "2026-01-06T16:00:00Z")
+
+            project.reloadLogAfterGitChange()
+            try await waitUntil { !project.isLoadingLog && project.commits.first?.subject == "c6-details feature commit" }
+            let preRebaseHash = try XCTUnwrap(project.commits.first?.hash)
+            project.setCommitSelection(primary: preRebaseHash, ids: [preRebaseHash])
+            await loadSelectedCommitAndSync(project, store: store)
+            XCTAssertFalse(project.commitFiles.isEmpty)
+            XCTAssertFalse(project.commitBody.isEmpty)
+            XCTAssertTrue(project.hasLoadedCommitSelection)
+
+            // Rebase rewrites preRebaseHash: reload must wipe all stale commit detail fields.
+            try git("rebase", "-q", "main")
+            store.afterBranchesChanged(project)
+            try await waitUntil { !project.isLoadingLog && project.commits.count == 6 && project.commits.first?.hash != preRebaseHash }
+
+            XCTAssertNil(project.selectedCommitID)
+            XCTAssertTrue(project.commitFiles.isEmpty)
+            XCTAssertTrue(project.commitBody.isEmpty)
+            XCTAssertTrue(project.commitFileSteps.isEmpty)
+            XCTAssertTrue(project.liveLogTabSnapshot(for: project.activeLogTabID).loadedCommitSelectionIDs.isEmpty)
+            XCTAssertFalse(project.hasLoadedCommitSelection)
+
+            // Now test multi-selection [rewritten, surviving] shrinking to [surviving]:
+            // stale multi-selection files/body must be cleared and hasLoadedCommitSelection reset to false.
+            try git("checkout", "-q", "-b", "feature-partial-shrink", c4.hash)
+            try write("partial.txt", "partial\n")
+            try git("add", "partial.txt")
+            try commit(by: alice, message: "c7-partial feature commit", date: "2026-01-07T10:00:00Z")
+
+            project.reloadLogAfterGitChange()
+            try await waitUntil { !project.isLoadingLog && project.commits.first?.subject == "c7-partial feature commit" }
+            let partialPreHash = try XCTUnwrap(project.commits.first?.hash)
+            project.setCommitSelection(primary: partialPreHash, ids: [partialPreHash, c4.hash])
+            await loadSelectedCommitAndSync(project, store: store)
+            XCTAssertFalse(project.commitFiles.isEmpty)
+            XCTAssertTrue(project.hasLoadedCommitSelection)
+
+            try git("rebase", "-q", "main")
+            store.afterBranchesChanged(project)
+            try await waitUntil { !project.isLoadingLog && project.commits.count == 6 && project.commits.first?.hash != partialPreHash }
+
+            XCTAssertEqual(project.selectedCommitID, c4.hash)
+            XCTAssertEqual(project.selectedCommitIDs, [c4.hash])
+            XCTAssertTrue(project.commitFiles.isEmpty)
+            XCTAssertTrue(project.commitBody.isEmpty)
+            XCTAssertFalse(project.hasLoadedCommitSelection)
+        }
+    }
+
+    @MainActor
+    func testLogTabAutoReloadsWhenMarkedStaleDuringInFlightResetLoad() async throws {
+        try await withIsolatedStore { store, _ in
+            let project = Project(url: root)
+            project.tab = .log
+            store.projects = [project]
+            store.selectedProjectID = project.id
+
+            store.loadActiveLogTab(for: project)
+            try await waitUntil { !project.isLoadingLog && project.commits.count == 5 }
+
+            // Start a reset load, then commit + markLogStale while it is still in-flight.
+            var completionCount = 0
+            project.loadLog(reset: true) {
+                completionCount += 1
+            }
+            try write("concurrent.txt", "new commit during load\n")
+            try git("add", "concurrent.txt")
+            try commit(by: bob, message: "c6 concurrent during load", date: "2026-01-06T18:00:00Z")
+            project.markLogStale()
+
+            // The in-flight load must detect becameStaleWhileLoading and automatically trigger a follow-up reload
+            // without firing completion prematurely.
+            try await waitUntil {
+                !project.isLoadingLog && !project.logStale && project.commits.first?.subject == "c6 concurrent during load"
+            }
+
+            XCTAssertEqual(project.commits.count, 6)
+            XCTAssertEqual(project.commits.first?.subject, "c6 concurrent during load")
+            XCTAssertFalse(project.logStale)
+            XCTAssertEqual(completionCount, 1)
+        }
+    }
+
+    @MainActor
     private func loadSelectedCommitAndSync(_ project: Project, store: AppStore) async {
         await withCheckedContinuation { continuation in
             project.loadSelectedCommit {

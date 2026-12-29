@@ -651,16 +651,16 @@ final class AppStore {
 
     private func handleAutoFetchCompletion(commonDirKey: String, result: GitAutoFetchCoordinator.RepoAutoFetchResult) {
         guard result.didUpdateRefs else { return }
-        for project in projects where !project.needsAccess && !project.isDormant {
-            guard Git.canonicalCommonDirKey(for: project.url) == commonDirKey else { continue }
-            if project.tab == .log && project.logAllBranches {
-                project.logStale = true
+        for project in projects where !project.needsAccess {
+            guard project.commonDirKey == commonDirKey else { continue }
+            project.markLogStale(includeActiveTab: !project.commits.isEmpty || project.isLoadingLog)
+            if !project.isDormant {
+                project.refresh()
             }
-            project.refresh()
             if popup == .gitGraph, gitGraph.projectID == project.id {
                 gitGraph.reload()
             }
-            if !AppEnvironment.isAppStore {
+            if !AppEnvironment.isAppStore, !project.isDormant {
                 refreshBranchesForAgent(at: project.url.path)
             }
         }
@@ -2342,7 +2342,7 @@ final class AppStore {
             project.suppressPassiveLogViewerSync = true
         }
         project.tab = .log
-        if syncLogOnSwitch, project.commits.isEmpty, !project.isLoadingLog {
+        if syncLogOnSwitch, project.needsLogLoad {
             loadActiveLogTab(for: project, syncViewerOnLoad: !preserveMainContent)
         }
     }
@@ -2467,7 +2467,9 @@ final class AppStore {
                 viewer.clear()
             }
         case .log:
-            if project.commits.isEmpty, !project.isLoadingLog { loadActiveLogTab(for: project) }
+            if project.needsLogLoad {
+                loadActiveLogTab(for: project)
+            }
             let commits = project.selectedCommits
             guard !commits.isEmpty, let id = project.selectedCommitFileID,
                   let change = project.commitFiles.first(where: { ChangeRow.fileID($0.path) == id }),
@@ -2784,7 +2786,7 @@ final class AppStore {
                 syncViewer()
             } else if targetTab == .log {
                 project.suppressPassiveLogViewerSync = true
-                if project.commits.isEmpty, !project.isLoadingLog {
+                if project.needsLogLoad {
                     loadActiveLogTab(for: project, syncViewerOnLoad: false)
                 }
             }

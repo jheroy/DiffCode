@@ -31,11 +31,7 @@ extension AppStore {
 
     /// HEAD or the branches moved: the lists, the tree and an open Git graph follow.
     func afterBranchesChanged(_ project: Project) {
-        project.invalidateFiles()
-        project.logStale = true
-        project.refresh()
-        if project.tab == .log { project.loadLog(reset: true) }
-        if popup == .gitGraph, gitGraph.projectID == project.id { gitGraph.reload() }
+        afterHistoryChanged(project)
         if !AppEnvironment.isAppStore {
             if let branch = project.status.branch, !branch.isEmpty {
                 let key = Self.canonicalWorktreeKey(for: project.url.path)

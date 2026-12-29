@@ -260,9 +260,26 @@ extension AppStore {
 
     func afterHistoryChanged(_ project: Project) {
         project.invalidateFiles()
-        project.logStale = true
-        project.refresh()
-        if project.tab == .log { project.loadLog(reset: true) }
+        let commonDirKey = project.commonDirKey
+        var targets: [Project] = [project]
+        for sibling in projects where sibling.id != project.id && sibling.commonDirKey == commonDirKey {
+            targets.append(sibling)
+        }
+        for target in targets {
+            let canRefreshNow = !target.needsAccess && !target.isDormant
+            if canRefreshNow && target.tab == .log {
+                target.markLogStale(includeActiveTab: false)
+                target.reloadLogAfterGitChange()
+            } else {
+                target.markLogStale(includeActiveTab: !target.commits.isEmpty || target.isLoadingLog)
+            }
+            if canRefreshNow {
+                target.refresh()
+            }
+            if popup == .gitGraph, gitGraph.projectID == target.id {
+                gitGraph.reload()
+            }
+        }
     }
 
     /// Space in the Changes list: ticks or unticks the selected files, all the same way.

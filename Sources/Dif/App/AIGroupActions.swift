@@ -1785,10 +1785,7 @@ extension AppStore {
                     }
                 }
 
-                project.invalidateFiles()
-                project.logStale = true
-                project.refresh()
-                if project.tab == .log { project.loadLog(reset: true) }
+                self.afterHistoryChanged(project)
                 if project.id == self.selectedProjectID {
                     self.syncViewer()
                 }

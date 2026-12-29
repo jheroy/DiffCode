@@ -1193,8 +1193,7 @@ final class Project: Identifiable {
                 guard let self = project else { return }
                 if gitStateChanged {
                     self.markFileIndexStale()
-                    if !self.commits.isEmpty { self.logStale = true }
-                    self.markInactiveLogTabsStale()
+                    self.markLogStale(includeActiveTab: !self.commits.isEmpty || self.isLoadingLog)
                 }
                 self.scheduleRefresh()
             }
@@ -1267,6 +1266,40 @@ final class Project: Identifiable {
     }
 
     @ObservationIgnored var logStale = false
+    @ObservationIgnored private var logMutationGeneration: UInt64 = 0
+    @ObservationIgnored private var cachedCommonDirKey: String?
+
+    /// Whether the active Log tab should load (either still empty and idle, or explicitly marked stale).
+    var needsLogLoad: Bool { (commits.isEmpty && !isLoadingLog) || logStale }
+
+    /// Canonical path of the Git common directory shared by this project and its linked worktrees.
+    var commonDirKey: String {
+        if let cachedCommonDirKey { return cachedCommonDirKey }
+        if let local = Git.resolveLocalGitDirectories(in: url) {
+            let key = local.commonDir.standardizedFileURL.resolvingSymlinksInPath().path
+            cachedCommonDirKey = key
+            return key
+        }
+        return Git.canonicalCommonDirKey(for: url)
+    }
+
+    /// Marks cached commit history as stale so switching to the Log tab (or finishing a refresh) reloads it.
+    func markLogStale(includeActiveTab: Bool = true) {
+        logAuthorsScopeKey = nil
+        markInactiveLogTabsStale()
+        guard includeActiveTab else { return }
+        logMutationGeneration &+= 1
+        logStale = true
+    }
+
+    /// Reloads the active Log tab after Git history or branch references changed, preserving loaded depth
+    /// and any surviving selection without resurrecting rewritten commits or hijacking scroll position.
+    func reloadLogAfterGitChange() {
+        loadLog(
+            reset: true,
+            atLeast: max(Self.logPageSize, min(commits.count, 2000))
+        )
+    }
 
     struct GitMetadataRefreshProbe: Sendable {
         let projectID: UUID
@@ -1376,14 +1409,7 @@ final class Project: Identifiable {
             self.lastRefresh = Date()
             self.refreshTask = nil
             if self.logStale, self.tab == .log {
-                self.logStale = false
-                self.logAuthorsScopeKey = nil
-                self.loadLog(
-                    reset: true,
-                    atLeast: max(Self.logPageSize, min(self.commits.count, 2000)),
-                    restorePrimary: self.selectedCommitID,
-                    restoreSelection: self.selectedCommitIDs
-                )
+                self.reloadLogAfterGitChange()
             }
             // Files edited, or a commit made: what differs from the commit compared with changes too.
             // Two commits compared with each other stay as they are.
@@ -1504,7 +1530,7 @@ final class Project: Identifiable {
             commitBody: commitBody,
             loadedCommitSelectionIDs: loadedCommitSelectionIDs,
             hasLoadedCommitSelection: hasLoadedCommitSelection,
-            isStale: stored?.isStale ?? false
+            isStale: logStale || (stored?.isStale ?? false)
         )
     }
 
@@ -1761,8 +1787,13 @@ final class Project: Identifiable {
         logTask?.cancel()
         logLoadGeneration &+= 1
         let generation = logLoadGeneration
+        let mutationGeneration = logMutationGeneration
         let targetTabID = activeLogTabID
         isLoadingLog = true
+        if reset {
+            logStale = false
+            logAuthorsScopeKey = nil
+        }
 
         let skip = reset ? 0 : commits.count
         let query = logQuery, authors = logAuthors, all = logAllBranches, ref = logRef, history = self.history
@@ -1854,7 +1885,9 @@ final class Project: Identifiable {
             }
             self.hasMoreCommits = rawPageCount >= effectiveLimit
             self.isLoadingLog = false
-            self.logStale = false
+            let becameStaleWhileLoading = self.logMutationGeneration != mutationGeneration
+            let nextStale = reset ? becameStaleWhileLoading : (self.logStale || becameStaleWhileLoading)
+            self.logStale = nextStale
             self.needsLogSelectionRestore = false
 
             if reset {
@@ -1866,19 +1899,17 @@ final class Project: Identifiable {
                             ?? self.commits.first(where: { surviving.contains($0.id) })?.id
                         self.setCommitSelection(primary: resolvedPrimary, ids: surviving)
                         if self.loadedCommitSelectionIDs != surviving {
-                            self.hasLoadedCommitSelection = false
+                            self.clearCommitSelectionDetails(preserveSelectionMetadata: true)
                         }
                         self.logRevealToken &+= 1
                     } else {
                         let firstID = self.commits.first?.id
                         self.setCommitSelection(primary: firstID, ids: firstID.map { [$0] } ?? [])
-                        self.hasLoadedCommitSelection = false
+                        self.clearCommitSelectionDetails()
                     }
-                } else if self.selectedCommit == nil {
+                } else if self.selectedCommitID == nil && self.selectedCommitIDs.isEmpty {
                     self.setCommitSelection(primary: nil, ids: [])
-                    self.commitFiles = []
-                    self.selectedCommitFileID = nil
-                    self.hasLoadedCommitSelection = false
+                    self.clearCommitSelectionDetails()
                 } else {
                     let known = Set(self.commits.map(\.id))
                     var surviving = self.selectedCommitIDs.intersection(known)
@@ -1887,26 +1918,53 @@ final class Project: Identifiable {
                     }
                     if surviving.isEmpty {
                         self.setCommitSelection(primary: nil, ids: [])
-                        self.commitFiles = []
-                        self.selectedCommitFileID = nil
+                        self.clearCommitSelectionDetails()
                     } else {
                         let resolvedPrimary = (self.selectedCommitID.flatMap { surviving.contains($0) ? $0 : nil })
                             ?? self.commits.first(where: { surviving.contains($0.id) })?.id
                         self.setCommitSelection(primary: resolvedPrimary, ids: surviving)
-                    }
-                    if self.loadedCommitSelectionIDs != Set(self.commitSelectionIDs) {
-                        self.hasLoadedCommitSelection = false
+                        if self.loadedCommitSelectionIDs != Set(self.commitSelectionIDs) {
+                            self.clearCommitSelectionDetails()
+                        }
                     }
                 }
             }
 
             if let idx = self.logTabs.firstIndex(where: { $0.id == targetTabID }) {
-                self.logTabs[idx].isStale = false
+                self.logTabs[idx].isStale = nextStale
             }
             self.syncActiveLogTabFromLive()
+            if reset && becameStaleWhileLoading && self.tab == .log && !self.needsAccess && !self.isDormant {
+                self.loadLog(
+                    reset: true,
+                    atLeast: max(Self.logPageSize, min(self.commits.count, 2000)),
+                    completion: completion
+                )
+                return
+            }
             completion?()
             self.onLogStateChanged?(self)
         }
+    }
+
+    private func clearCommitSelectionDetails(preserveSelectionMetadata: Bool = false) {
+        commitTask?.cancel()
+        commitTask = nil
+        commitLoadGeneration += 1
+        loadingCommitSelectionIDs = nil
+        pendingCommitCompletions.removeAll()
+        isLoadingCommit = false
+        commitFiles = []
+        commitSelectionIsNonContiguous = false
+        commitFileSteps = [:]
+        commitSkippedMergeCount = 0
+        commitBody = ""
+        if !preserveSelectionMetadata {
+            selectedCommitFileID = nil
+            commitCollapsed.removeAll()
+        }
+        loadedCommitSelectionIDs = []
+        hasLoadedCommitSelection = false
     }
 
     /// Loads the file list of the selected commit or commit range. `completion` runs once the list is in place.
@@ -1914,21 +1972,7 @@ final class Project: Identifiable {
         let targetTabID = activeLogTabID
         let selected = selectedCommits
         guard let primary = selected.first else {
-            commitTask?.cancel()
-            commitTask = nil
-            commitLoadGeneration += 1
-            loadingCommitSelectionIDs = nil
-            pendingCommitCompletions.removeAll()
-            isLoadingCommit = false
-            commitFiles = []
-            commitSelectionIsNonContiguous = false
-            commitFileSteps = [:]
-            commitSkippedMergeCount = 0
-            commitBody = ""
-            selectedCommitFileID = nil
-            commitCollapsed.removeAll()
-            loadedCommitSelectionIDs = []
-            hasLoadedCommitSelection = false
+            clearCommitSelectionDetails()
             syncActiveLogTabFromLive()
             completion()
             return

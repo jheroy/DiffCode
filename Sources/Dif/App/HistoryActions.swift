@@ -94,9 +94,8 @@ extension AppStore {
         let shouldRestore = project.needsLogSelectionRestore || preserveExistingSelection
         let restorePrimary = shouldRestore ? project.selectedCommitID : nil
         let restoreSelection = shouldRestore ? project.selectedCommitIDs : []
-        let minLoad = (restorePrimary != nil || !restoreSelection.isEmpty)
-            ? max(Project.logPageSize, min(max(project.commits.count, 500), 2000))
-            : 0
+        let desiredMin = (restorePrimary != nil || !restoreSelection.isEmpty) ? max(project.commits.count, 500) : project.commits.count
+        let minLoad = max(Project.logPageSize, min(desiredMin, 2000))
         project.loadLog(
             reset: true,
             atLeast: minLoad,

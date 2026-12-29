@@ -1831,6 +1831,7 @@ struct LogPanel: View {
             searchWork = nil
             manualFilesHeight = nil
             showAuthorPopover = false
+            syncLogOnEntry()
         }
         .onChange(of: project.activeLogTabID) { _, _ in
             searchWork?.cancel()
@@ -1854,19 +1855,22 @@ struct LogPanel: View {
             }
         }
         .onAppear {
-            let preserveMainContent = store.hasDisplayedMainWindowContent
-            if preserveMainContent {
-                project.suppressPassiveLogViewerSync = true
-                store.suppressPassiveViewerSync = true
-            }
-            // A load already running (one asked for by the Git graph) is not replaced by a plain one.
-            if project.commits.isEmpty {
-                if !project.isLoadingLog {
-                    store.loadActiveLogTab(for: project, syncViewerOnLoad: !preserveMainContent)
-                }
-            } else if project.commitFiles.isEmpty && !project.selectedCommits.isEmpty {
-                store.commitSelectionChanged(project, revealViewer: false, syncViewer: !preserveMainContent)
-            }
+            syncLogOnEntry()
+        }
+    }
+
+    private func syncLogOnEntry() {
+        let preserveMainContent = store.hasDisplayedMainWindowContent
+        if preserveMainContent {
+            project.suppressPassiveLogViewerSync = true
+            store.suppressPassiveViewerSync = true
+        }
+        // A load already running (one asked for by the Git graph) is not replaced by a plain one,
+        // unless the cached log was explicitly marked stale after a Git operation.
+        if project.needsLogLoad {
+            store.loadActiveLogTab(for: project, syncViewerOnLoad: !preserveMainContent)
+        } else if (!project.hasLoadedCommitSelection || project.commitFiles.isEmpty) && !project.selectedCommits.isEmpty {
+            store.commitSelectionChanged(project, revealViewer: false, syncViewer: !preserveMainContent)
         }
     }
 
