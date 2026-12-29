@@ -1,7 +1,7 @@
 import Foundation
 
 /// One entry of `git stash list`.
-struct StashEntry: Identifiable, Hashable {
+struct StashEntry: Identifiable, Hashable, Sendable {
     /// The stash commit: the tracked files as they were. Stays the same while the list around it changes.
     var hash: String
     /// Its place in the list when read, `stash@{index}`. Stashes added or dropped since move it: act by `hash`.
@@ -89,9 +89,13 @@ extension Git {
 
     /// Brings a stash's changes back into the working tree. It stays in the list, unless `drop`: then it goes once
     /// its changes are in without conflicts (`stash pop`).
-    static func stashApply(_ entry: StashEntry, drop: Bool, in dir: URL) async throws {
+    /// Pass `preserveIndex: true` to restore staged/unstaged separation via `--index`.
+    static func stashApply(_ entry: StashEntry, drop: Bool, preserveIndex: Bool = false, in dir: URL) async throws {
         let current = try await currentStash(entry, in: dir)
-        _ = try await run(["stash", drop ? "pop" : "apply", "--quiet", current.name], in: dir)
+        var args = ["stash", drop ? "pop" : "apply", "--quiet"]
+        if preserveIndex { args.append("--index") }
+        args.append(current.name)
+        _ = try await run(args, in: dir)
     }
 
     static func stashDrop(_ entry: StashEntry, in dir: URL) async throws {

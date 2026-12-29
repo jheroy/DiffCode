@@ -18,8 +18,17 @@ private struct WorktreeMergeContext {
 /// Creating and removing linked Git work trees from the sidebar.
 extension AppStore {
     /// Opens the New Worktree dialog targeting `project`'s main repository.
-    func presentNewWorktree(for project: Project) {
+    /// When `moveUncommittedChanges` is true, moves all uncommitted changes (staged, unstaged, and untracked)
+    /// from `project` into the newly created work tree.
+    func presentNewWorktree(for project: Project, moveUncommittedChanges: Bool = false) {
         guard !project.needsAccess, !gitMissing else { return }
+        if moveUncommittedChanges {
+            if let running = project.activity {
+                showToast(L("Wait for “\(running)” to finish", "请等“\(running)”完成"))
+                return
+            }
+            guard viewer.saveEdits() else { return }
+        }
         let ownerProject = project.worktreeOf.flatMap { self.project($0) } ?? (project.worktreeOf == nil ? project : nil)
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -32,6 +41,24 @@ extension AppStore {
             let mainProject = ownerProject ?? self.projects.first {
                 Self.canonicalPath($0.url) == Self.canonicalPath(mainURL)
             }
+
+            var changesToMove: [FileChange] = []
+            if moveUncommittedChanges {
+                if let mainProject, mainProject.id != project.id, let running = mainProject.activity {
+                    self.showToast(L("Wait for “\(running)” to finish", "请等“\(running)”完成"))
+                    return
+                }
+                do {
+                    changesToMove = try await Worktree.validateSourceForMovingChanges(in: project.url)
+                } catch let moveError as Worktree.MoveChangesError {
+                    self.showToast(moveError.localizedDescription)
+                    return
+                } catch {
+                    self.showFailure(L("Could not inspect local changes", "无法检查本地改动"), error)
+                    return
+                }
+            }
+
             async let refsTask = (try? await Git.refs(in: mainURL)) ?? []
             async let worktreesTask = Git.worktrees(in: mainURL)
             let isLinkedWorktree = project.worktreeOf != nil || Self.canonicalPath(mainURL) != Self.canonicalPath(project.url)
@@ -78,16 +105,39 @@ extension AppStore {
                 existingBranchChoices: existingChoices,
                 initialBaseRef: initialBaseRef
             )
-            var request = DialogRequest(
-                style: .info,
-                symbol: "square.on.square",
-                title: L("New Worktree", "新建工作树"),
-                message: L("Create a linked work tree for \(form.repoName).", "为 \(form.repoName) 创建一个新的工作树。"),
-                confirmTitle: L("Create", "创建")
-            )
+
+            var request: DialogRequest
+            if moveUncommittedChanges {
+                let changeCount = changesToMove.count
+                let countPhraseEn = changeCount == 1 ? "1 uncommitted change" : "\(changeCount) uncommitted changes"
+                request = DialogRequest(
+                    style: .info,
+                    symbol: "rectangle.portrait.and.arrow.right",
+                    title: L("New Worktree & Move Changes", "新建工作树并移动未提交改动"),
+                    message: L(
+                        "Create a linked work tree for \(form.repoName) and move \(countPhraseEn) (including untracked files) from “\(project.name)” into it.",
+                        "为 \(form.repoName) 创建新的工作树，并将「\(project.name)」中的 \(changeCount) 处未提交改动（含未跟踪文件）移动过去。"
+                    ),
+                    confirmTitle: L("Create & Move", "创建并移动")
+                )
+                (request.items, request.hiddenCount) = DialogRequest.files(changesToMove, limit: 5)
+            } else {
+                request = DialogRequest(
+                    style: .info,
+                    symbol: "square.on.square",
+                    title: L("New Worktree", "新建工作树"),
+                    message: L("Create a linked work tree for \(form.repoName).", "为 \(form.repoName) 创建一个新的工作树。"),
+                    confirmTitle: L("Create", "创建")
+                )
+            }
             request.worktreeForm = form
             request.onConfirm = { [weak self] in
-                self?.createWorktree(from: form, mainProject: mainProject)
+                self?.createWorktree(
+                    from: form,
+                    sourceProject: project,
+                    mainProject: mainProject,
+                    moveUncommittedChanges: moveUncommittedChanges
+                )
             }
             self.ask(request)
         }
@@ -133,7 +183,15 @@ extension AppStore {
         }
     }
 
-    private func createWorktree(from form: WorktreeDialogForm, mainProject: Project?) {
+    private func createWorktree(
+        from form: WorktreeDialogForm,
+        sourceProject: Project,
+        mainProject: Project?,
+        moveUncommittedChanges: Bool
+    ) {
+        if moveUncommittedChanges {
+            guard viewer.saveEdits() else { return }
+        }
         let repoURL = form.repoURL
         let destination = form.resolvedURL
         let branch: String
@@ -158,7 +216,24 @@ extension AppStore {
             }
         }
 
-        let perform: @MainActor () async -> Void = { [weak self] in
+        let companionMain = (moveUncommittedChanges && mainProject?.id != sourceProject.id) ? mainProject : nil
+        if moveUncommittedChanges {
+            if let running = sourceProject.activity {
+                showToast(L("Wait for “\(running)” to finish", "请等“\(running)”完成"))
+                return
+            }
+            if let running = companionMain?.activity {
+                showToast(L("Wait for “\(running)” to finish", "请等“\(running)”完成"))
+                return
+            }
+        }
+
+        let perform: @MainActor () async -> Void = { [weak self, weak companionMain] in
+            defer {
+                if let companionMain {
+                    companionMain.activity = nil
+                }
+            }
             guard let self else { return }
             let parentDir = destination.deletingLastPathComponent()
             if FolderAccess.shared.isNeeded, !FolderAccess.shared.covers(parentDir.path) {
@@ -169,24 +244,90 @@ extension AppStore {
                     return
                 }
             }
+
+            if !moveUncommittedChanges {
+                do {
+                    try await Git.addWorktree(
+                        in: repoURL,
+                        at: destination,
+                        branch: branch,
+                        createBranch: createBranch,
+                        baseRef: baseRef
+                    )
+                    await self.registerCreatedWorktree(at: destination, under: mainProject)
+                    self.showToast(L("Created work tree \(destination.lastPathComponent)",
+                                     "已创建工作树 \(destination.lastPathComponent)"))
+                } catch {
+                    self.showFailure(L("Could not create work tree", "无法创建工作树"), error)
+                }
+                return
+            }
+
             do {
-                try await Git.addWorktree(
+                let outcome = try await Worktree.createMovingUncommittedChanges(
+                    from: sourceProject.url,
                     in: repoURL,
                     at: destination,
                     branch: branch,
                     createBranch: createBranch,
                     baseRef: baseRef
                 )
-                await self.registerCreatedWorktree(at: destination, under: mainProject)
-                self.showToast(L("Created work tree \(destination.lastPathComponent)",
-                                 "已创建工作树 \(destination.lastPathComponent)"))
+                sourceProject.invalidateFiles()
+                sourceProject.refresh()
+                let created = await self.registerCreatedWorktree(at: destination, under: mainProject)
+                if let created {
+                    created.invalidateFiles()
+                    created.refresh()
+                }
+                let folderName = destination.lastPathComponent
+                switch outcome {
+                case .moved(let preservedIndex):
+                    if preservedIndex {
+                        self.showToast(L("Created work tree \(folderName) and moved uncommitted changes",
+                                         "已创建工作树 \(folderName) 并移动所有未提交改动"))
+                    } else {
+                        self.showToast(L("Created work tree \(folderName) and moved changes (staging state not preserved)",
+                                         "已创建工作树 \(folderName) 并移动未提交改动（暂存区状态未保留）"))
+                    }
+                case .movedWithConflicts(let stash, _):
+                    let note = L("The temporary stash \(stash.name) (“\(stash.title)”) was kept in the stash list until you drop it.",
+                                 "临时 Stash \(stash.name)（「\(stash.title)」）已保留在 Stash 列表中，不会丢失。")
+                    if let created {
+                        self.handleConflictsDetected(
+                            in: created,
+                            title: L("Moved changes clashed with the new work tree", "移动改动到新工作树时出现冲突"),
+                            note: note
+                        )
+                    } else {
+                        self.showToast(L("Created work tree \(folderName) with conflicts · stash \(stash.name) kept",
+                                         "已创建工作树 \(folderName)，但应用改动时有冲突 · Stash \(stash.name) 已保留"))
+                    }
+                case .createdButApplyFailed(let stash, let errorMessage):
+                    self.showFailure(
+                        L("Work tree created, but changes could not be applied",
+                          "已创建工作树，但无法自动应用未提交改动"),
+                        WorkingTree.Failure(message: errorMessage),
+                        note: L("Your changes are safely kept in stash \(stash.name) (“\(stash.title)”).",
+                                "你的改动已安全保留在 Stash 列表 \(stash.name)（「\(stash.title)」）中，可手动应用。")
+                    )
+                }
             } catch {
-                self.showFailure(L("Could not create work tree", "无法创建工作树"), error)
+                sourceProject.invalidateFiles()
+                sourceProject.refresh()
+                self.showFailure(L("Could not create work tree and move changes", "无法创建工作树并移动未提交改动"), error)
             }
         }
 
-        if let mainProject {
-            runActivity(L("Creating work tree…", "正在创建工作树…"), in: mainProject, perform)
+        let activityTitle = moveUncommittedChanges
+            ? L("Creating work tree and moving changes…", "正在创建工作树并移动未提交改动…")
+            : L("Creating work tree…", "正在创建工作树…")
+        let activityTarget = moveUncommittedChanges ? sourceProject : mainProject
+        if let activityTarget {
+            if let companionMain {
+                companionMain.activity = activityTitle
+                companionMain.activityCancellable = false
+            }
+            runActivity(activityTitle, in: activityTarget, perform)
         } else {
             Task { @MainActor in await perform() }
         }

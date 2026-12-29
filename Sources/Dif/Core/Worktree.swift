@@ -79,6 +79,65 @@ struct WorktreeMergeResult: Equatable, Sendable {
 
 /// High-level work tree removal, merge inspection, and execution helpers built on `Git.run`.
 enum Worktree {
+    /// Result of applying moved uncommitted changes into a newly created linked work tree.
+    enum MoveChangesOutcome: Sendable {
+        /// All changes were applied cleanly into the new work tree and the temporary stash was dropped.
+        case moved(preservedIndex: Bool)
+        /// The new work tree was created, but applying the changes produced merge conflicts;
+        /// the stash is kept in the stash list so no changes are lost.
+        case movedWithConflicts(stash: StashEntry, conflictedPaths: [String])
+        /// The new work tree was created and left clean, but applying the stash failed;
+        /// the stash is kept in the stash list so the user can apply it manually.
+        case createdButApplyFailed(stash: StashEntry, errorMessage: String)
+    }
+
+    /// Structured errors for creating a new work tree while moving uncommitted changes into it.
+    enum MoveChangesError: Error, LocalizedError, Sendable {
+        case invalidBranchName
+        case destinationAlreadyExists(URL)
+        case operationInProgress(RepoOperation)
+        case initialUnbornHead
+        case unresolvedConflicts
+        case noUncommittedChanges
+        case stashNotCreated
+        case worktreeCreationFailed(underlying: Error, restoredSource: Bool, stash: StashEntry?)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidBranchName:
+                return L("Enter a valid branch name before creating a work tree.",
+                         "请先输入有效的分支名后再创建工作树。")
+            case .destinationAlreadyExists(let url):
+                return L("A file or folder already exists at “\(url.path)”.",
+                         "目标路径「\(url.path)」已存在文件或文件夹。")
+            case .operationInProgress(let operation):
+                return L("Finish or abort the \(operation.command) before moving uncommitted changes.",
+                         "移动未提交改动前，请先完成或中止当前正在进行的 \(operation.command)。")
+            case .initialUnbornHead:
+                return L("This repository has no commits yet. Make an initial commit before creating a work tree.",
+                         "该仓库还没有任何提交，请先完成首次提交后再创建工作树。")
+            case .unresolvedConflicts:
+                return L("Resolve the merge conflicts in this work tree before moving uncommitted changes.",
+                         "移动未提交改动前，请先解决当前工作树中的冲突。")
+            case .noUncommittedChanges:
+                return L("There are no uncommitted changes to move.",
+                         "当前工作树没有可移动的未提交改动。")
+            case .stashNotCreated:
+                return L("Git could not package the local changes into a stash (for example, only dirty submodules changed).",
+                         "Git 无法将当前改动打包暂存（例如仅有子模块内部改动）。")
+            case .worktreeCreationFailed(let underlying, let restoredSource, let stash):
+                let detail = underlying.localizedDescription
+                if restoredSource {
+                    return detail
+                }
+                if let stash {
+                    return L("\(detail)\nYour changes could not be restored automatically, but they are safely saved in stash \(stash.name) (“\(stash.title)”).",
+                             "\(detail)\n未能自动恢复原工作树的改动，但改动已安全保存在 Stash 列表 \(stash.name)（「\(stash.title)」）中。")
+                }
+                return detail
+            }
+        }
+    }
     /// Structured error distinguishing work tree removal failure from post-removal branch deletion failure.
     struct RemovalError: Error, LocalizedError, Sendable {
         enum Stage: Equatable, Sendable {
@@ -911,6 +970,125 @@ enum Worktree {
 
         guard let out = try? await Git.runString(args, in: repoRoot) else { return 0 }
         return Int(out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    }
+
+    /// Validates that `sourceDir` is eligible to move uncommitted changes out of it and returns its live changes.
+    static func validateSourceForMovingChanges(in sourceDir: URL) async throws -> [FileChange] {
+        let sourceGitDir = Git.resolveLocalGitDirectories(in: sourceDir)?.gitDir
+        let status = try await Git.status(in: sourceDir, gitDirectory: sourceGitDir)
+
+        if let operation = status.operation {
+            throw MoveChangesError.operationInProgress(operation)
+        }
+        if status.isInitial {
+            throw MoveChangesError.initialUnbornHead
+        }
+        if status.conflictCount > 0 {
+            throw MoveChangesError.unresolvedConflicts
+        }
+        guard !status.changes.isEmpty else {
+            throw MoveChangesError.noUncommittedChanges
+        }
+        return status.changes
+    }
+
+    /// Creates a linked work tree and moves all uncommitted changes (staged, unstaged, and untracked files)
+    /// from `sourceDir` into the newly created work tree via a shared temporary Git stash.
+    ///
+    /// Safety guarantees:
+    /// - Validates branch name, destination path, and source work tree state before mutating anything.
+    /// - If creating the work tree fails after stashing, automatically pops the stash back into `sourceDir`.
+    /// - If applying the stash produces conflicts, keeps the stash in the stash list so no changes are lost.
+    /// - If applying fails without conflicts after partially dirtying the newly created work tree, verifies the
+    ///   stash is still intact and cleans the new work tree so a manual stash apply will not be blocked.
+    static func createMovingUncommittedChanges(
+        from sourceDir: URL,
+        in repoDir: URL,
+        at destination: URL,
+        branch: String,
+        createBranch: Bool,
+        baseRef: String? = nil
+    ) async throws -> MoveChangesOutcome {
+        let trimmedBranch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBranch.isEmpty else {
+            throw MoveChangesError.invalidBranchName
+        }
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            throw MoveChangesError.destinationAlreadyExists(destination)
+        }
+        _ = try await validateSourceForMovingChanges(in: sourceDir)
+
+        let stashMessage = "Move uncommitted changes to worktree \(trimmedBranch)"
+        guard let stash = try await Git.stashPush(message: stashMessage, includeUntracked: true, in: sourceDir) else {
+            throw MoveChangesError.stashNotCreated
+        }
+
+        do {
+            try await Git.addWorktree(
+                in: repoDir,
+                at: destination,
+                branch: trimmedBranch,
+                createBranch: createBranch,
+                baseRef: baseRef
+            )
+        } catch {
+            let restored = await restoreTemporaryStash(stash, in: sourceDir)
+            throw MoveChangesError.worktreeCreationFailed(
+                underlying: error,
+                restoredSource: restored,
+                stash: restored ? nil : stash
+            )
+        }
+
+        return await applyTemporaryStash(stash, in: destination)
+    }
+
+    private static func applyTemporaryStash(_ stash: StashEntry, in destination: URL) async -> MoveChangesOutcome {
+        var lastErrorMessage = ""
+        for preserveIndex in [true, false] {
+            do {
+                try await Git.stashApply(stash, drop: true, preserveIndex: preserveIndex, in: destination)
+                return .moved(preservedIndex: preserveIndex)
+            } catch {
+                lastErrorMessage = error.localizedDescription
+                let conflicts = await conflictedPaths(in: destination)
+                if !conflicts.isEmpty {
+                    return .movedWithConflicts(stash: stash, conflictedPaths: conflicts)
+                }
+                let isClean = (try? await strictCountUncommittedChanges(in: destination)) == 0
+                if preserveIndex && isClean {
+                    // `--index` was rejected without modifying the destination working tree
+                    // (e.g. "Conflicts in index. Try without --index."); retry without `--index`.
+                    continue
+                }
+                if !isClean, (try? await Git.currentStash(stash, in: destination)) != nil {
+                    _ = try? await Git.run(["reset", "--hard", "--quiet", "HEAD"], in: destination)
+                    _ = try? await Git.run(["clean", "-fd", "-q"], in: destination)
+                }
+                return .createdButApplyFailed(stash: stash, errorMessage: lastErrorMessage)
+            }
+        }
+        return .createdButApplyFailed(stash: stash, errorMessage: lastErrorMessage)
+    }
+
+    private static func restoreTemporaryStash(_ stash: StashEntry, in dir: URL) async -> Bool {
+        if (try? await Git.stashApply(stash, drop: true, preserveIndex: true, in: dir)) != nil {
+            return true
+        }
+        let isClean = (try? await strictCountUncommittedChanges(in: dir)) == 0
+        if isClean, (try? await Git.stashApply(stash, drop: true, preserveIndex: false, in: dir)) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func conflictedPaths(in dir: URL) async -> [String] {
+        guard let data = try? await Git.run(["diff", "--name-only", "--diff-filter=U", "-z"], in: dir) else {
+            return []
+        }
+        return data
+            .split(separator: 0, omittingEmptySubsequences: true)
+            .map { String(decoding: $0, as: UTF8.self) }
     }
 }
 

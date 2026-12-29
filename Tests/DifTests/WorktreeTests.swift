@@ -864,4 +864,291 @@ final class WorktreeTests: XCTestCase {
         )
         XCTAssertEqual(form.baseRef, "perf-fix-and-optimize")
     }
+
+    func testCreateWorktreeMovingUncommittedChangesPreservesStagedUnstagedAndUntracked() async throws {
+        try Data("ignored.log\n".utf8).write(to: repo.appendingPathComponent(".gitignore"))
+        try Data("tracked\n".utf8).write(to: repo.appendingPathComponent("tracked.txt"))
+        try git(repo, "add", ".gitignore", "tracked.txt")
+        try git(repo, "commit", "-q", "-m", "Add tracked and gitignore")
+
+        // Mix of staged, unstaged, partially-staged, untracked, and ignored files.
+        try Data("staged change\n".utf8).write(to: repo.appendingPathComponent("README.md"))
+        try git(repo, "add", "README.md")
+        try Data("staged + unstaged\n".utf8).write(to: repo.appendingPathComponent("README.md"))
+        try Data("unstaged tracked\n".utf8).write(to: repo.appendingPathComponent("tracked.txt"))
+        try Data("brand new file\n".utf8).write(to: repo.appendingPathComponent("notes.txt"))
+        try Data("keep ignored here\n".utf8).write(to: repo.appendingPathComponent("ignored.log"))
+
+        let destination = Git.defaultWorktreeURL(for: repo, branch: "feat/move-changes")
+        let outcome = try await Worktree.createMovingUncommittedChanges(
+            from: repo,
+            in: repo,
+            at: destination,
+            branch: "feat/move-changes",
+            createBranch: true
+        )
+
+        guard case .moved(let preservedIndex) = outcome else {
+            return XCTFail("Expected clean .moved outcome, got \(outcome)")
+        }
+        XCTAssertTrue(preservedIndex)
+
+        // Source working tree is clean (ignored file remains untouched).
+        let sourceStatus = try await Git.status(in: repo)
+        XCTAssertTrue(sourceStatus.changes.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repo.appendingPathComponent("ignored.log").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("notes.txt").path))
+
+        // Destination worktree received all changes with staged/unstaged separation intact.
+        let destStatus = try await Git.status(in: destination)
+        XCTAssertEqual(destStatus.branch, "feat/move-changes")
+        XCTAssertEqual(destStatus.changes.first { $0.path == "README.md" }?.kind, .modified)
+        XCTAssertEqual(destStatus.changes.first { $0.path == "tracked.txt" }?.kind, .modified)
+        XCTAssertEqual(destStatus.changes.first { $0.path == "notes.txt" }?.kind, .untracked)
+        let destPorcelain = try await Git.runString(["status", "--porcelain=v1"], in: destination)
+        XCTAssertTrue(destPorcelain.contains("MM README.md"))
+        XCTAssertTrue(destPorcelain.contains(" M tracked.txt"))
+        XCTAssertTrue(destPorcelain.contains("?? notes.txt"))
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("notes.txt"), encoding: .utf8), "brand new file\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("ignored.log").path))
+
+        // Temporary stash is dropped after clean apply.
+        let stashes = await Git.stashes(in: repo)
+        XCTAssertTrue(stashes.isEmpty)
+    }
+
+    func testCreateWorktreeMovingChangesFromLinkedWorktreeToAnotherWorktree() async throws {
+        let wtA = Git.defaultWorktreeURL(for: repo, branch: "feat/source-wt")
+        try await Git.addWorktree(in: repo, at: wtA, branch: "feat/source-wt", createBranch: true)
+        try Data("from source worktree\n".utf8).write(to: wtA.appendingPathComponent("README.md"))
+        try Data("untracked in wtA\n".utf8).write(to: wtA.appendingPathComponent("draft.txt"))
+
+        let wtB = Git.defaultWorktreeURL(for: repo, branch: "feat/target-wt")
+        let outcome = try await Worktree.createMovingUncommittedChanges(
+            from: wtA,
+            in: repo,
+            at: wtB,
+            branch: "feat/target-wt",
+            createBranch: true,
+            baseRef: "feat/source-wt"
+        )
+
+        guard case .moved(let preservedIndex) = outcome else {
+            return XCTFail("Expected clean .moved outcome, got \(outcome)")
+        }
+        XCTAssertTrue(preservedIndex)
+
+        let sourceStatus = try await Git.status(in: wtA)
+        XCTAssertTrue(sourceStatus.changes.isEmpty)
+        let destStatus = try await Git.status(in: wtB)
+        XCTAssertEqual(destStatus.branch, "feat/target-wt")
+        XCTAssertEqual(Set(destStatus.changes.map(\.path)), Set(["README.md", "draft.txt"]))
+        let stashes = await Git.stashes(in: repo)
+        XCTAssertTrue(stashes.isEmpty)
+    }
+
+    func testCreateWorktreeMovingChangesRollsBackSourceWhenWorktreeAddFails() async throws {
+        try Data("staged rollback\n".utf8).write(to: repo.appendingPathComponent("README.md"))
+        try git(repo, "add", "README.md")
+        try Data("untracked rollback\n".utf8).write(to: repo.appendingPathComponent("keep-me.txt"))
+
+        // Using an already-existing branch with `createBranch: true` forces `git worktree add` to fail.
+        let destination = Git.defaultWorktreeURL(for: repo, branch: "main-duplicate")
+        do {
+            _ = try await Worktree.createMovingUncommittedChanges(
+                from: repo,
+                in: repo,
+                at: destination,
+                branch: "main",
+                createBranch: true
+            )
+            XCTFail("Expected worktree creation failure")
+        } catch let error as Worktree.MoveChangesError {
+            guard case .worktreeCreationFailed(_, let restoredSource, let stash) = error else {
+                return XCTFail("Unexpected MoveChangesError: \(error)")
+            }
+            XCTAssertTrue(restoredSource)
+            XCTAssertNil(stash)
+        }
+
+        // Source working tree changes were restored completely, including staged state and untracked file.
+        let porcelain = try await Git.runString(["status", "--porcelain=v1"], in: repo)
+        XCTAssertTrue(porcelain.contains("M  README.md"))
+        XCTAssertTrue(porcelain.contains("?? keep-me.txt"))
+        XCTAssertEqual(try String(contentsOf: repo.appendingPathComponent("keep-me.txt"), encoding: .utf8), "untracked rollback\n")
+        let stashes = await Git.stashes(in: repo)
+        XCTAssertTrue(stashes.isEmpty)
+    }
+
+    func testCreateWorktreeMovingChangesKeepsStashOnApplyConflictWithNonASCIIPath() async throws {
+        let nonASCIIFile = "中文文件.txt"
+        try Data("base\n".utf8).write(to: repo.appendingPathComponent(nonASCIIFile))
+        try git(repo, "add", nonASCIIFile)
+        try git(repo, "commit", "-q", "-m", "Add Chinese file")
+
+        try git(repo, "checkout", "-q", "-b", "other")
+        try Data("other branch content\n".utf8).write(to: repo.appendingPathComponent(nonASCIIFile))
+        try git(repo, "add", nonASCIIFile)
+        try git(repo, "commit", "-q", "-m", "Other branch edit")
+        try git(repo, "checkout", "-q", "main")
+
+        // Uncommitted edit on `main` conflicts with `other`.
+        try Data("conflicting local edit\n".utf8).write(to: repo.appendingPathComponent(nonASCIIFile))
+
+        let destination = Git.defaultWorktreeURL(for: repo, branch: "feat/from-other")
+        let outcome = try await Worktree.createMovingUncommittedChanges(
+            from: repo,
+            in: repo,
+            at: destination,
+            branch: "feat/from-other",
+            createBranch: true,
+            baseRef: "other"
+        )
+
+        guard case .movedWithConflicts(let stash, let conflictedPaths) = outcome else {
+            return XCTFail("Expected .movedWithConflicts, got \(outcome)")
+        }
+        XCTAssertEqual(conflictedPaths, [nonASCIIFile])
+
+        let sourceStatus = try await Git.status(in: repo)
+        XCTAssertTrue(sourceStatus.changes.isEmpty)
+
+        // Stash must be retained so no changes are lost.
+        let stashes = await Git.stashes(in: repo)
+        XCTAssertTrue(stashes.contains { $0.hash == stash.hash })
+    }
+
+    func testCreateWorktreeMovingChangesCleansPartialApplyOnUntrackedCollision() async throws {
+        try git(repo, "checkout", "-q", "-b", "other")
+        try Data("committed on other\n".utf8).write(to: repo.appendingPathComponent("collide.txt"))
+        try git(repo, "add", "collide.txt")
+        try git(repo, "commit", "-q", "-m", "Add collide.txt on other")
+        try git(repo, "checkout", "-q", "main")
+
+        // Tracked edit + untracked file colliding with a tracked file on `other`.
+        try Data("tracked edit\n".utf8).write(to: repo.appendingPathComponent("README.md"))
+        try Data("untracked local\n".utf8).write(to: repo.appendingPathComponent("collide.txt"))
+
+        let destination = Git.defaultWorktreeURL(for: repo, branch: "feat/untracked-collision")
+        let outcome = try await Worktree.createMovingUncommittedChanges(
+            from: repo,
+            in: repo,
+            at: destination,
+            branch: "feat/untracked-collision",
+            createBranch: true,
+            baseRef: "other"
+        )
+
+        guard case .createdButApplyFailed(let stash, _) = outcome else {
+            return XCTFail("Expected .createdButApplyFailed, got \(outcome)")
+        }
+
+        // Newly created work tree must be cleaned back to HEAD so manual stash apply is not blocked.
+        let destStatus = try await Git.status(in: destination)
+        XCTAssertTrue(destStatus.changes.isEmpty)
+        let sourceStatus = try await Git.status(in: repo)
+        XCTAssertTrue(sourceStatus.changes.isEmpty)
+        let stashes = await Git.stashes(in: repo)
+        XCTAssertTrue(stashes.contains { $0.hash == stash.hash })
+    }
+
+    func testCreateWorktreeMovingChangesFallsBackWhenIndexApplyRejected() async throws {
+        let initial = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n"
+        try Data(initial.utf8).write(to: repo.appendingPathComponent("file.txt"))
+        try git(repo, "add", "file.txt")
+        try git(repo, "commit", "-q", "-m", "Add multi-line file")
+
+        // On `other`, change line 1.
+        try git(repo, "checkout", "-q", "-b", "other")
+        let otherContent = "line1-other\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n"
+        try Data(otherContent.utf8).write(to: repo.appendingPathComponent("file.txt"))
+        try git(repo, "add", "file.txt")
+        try git(repo, "commit", "-q", "-m", "Modify line1 on other")
+        try git(repo, "checkout", "-q", "main")
+
+        // On `main`, stage a change to line 3 (within patch context of line 1, so `--index` rejects cleanly,
+        // while plain 3-way `git stash pop` without `--index` merges line1-other and line3-staged cleanly).
+        let mainStaged = "line1\nline2\nline3-staged\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n"
+        try Data(mainStaged.utf8).write(to: repo.appendingPathComponent("file.txt"))
+        try git(repo, "add", "file.txt")
+
+        let destination = Git.defaultWorktreeURL(for: repo, branch: "feat/index-fallback")
+        let outcome = try await Worktree.createMovingUncommittedChanges(
+            from: repo,
+            in: repo,
+            at: destination,
+            branch: "feat/index-fallback",
+            createBranch: true,
+            baseRef: "other"
+        )
+
+        guard case .moved(let preservedIndex) = outcome else {
+            return XCTFail("Expected .moved(preservedIndex: false), got \(outcome)")
+        }
+        XCTAssertFalse(preservedIndex)
+
+        let merged = try String(contentsOf: destination.appendingPathComponent("file.txt"), encoding: .utf8)
+        XCTAssertTrue(merged.contains("line1-other\n"))
+        XCTAssertTrue(merged.contains("line3-staged\n"))
+        let stashes = await Git.stashes(in: repo)
+        XCTAssertTrue(stashes.isEmpty)
+    }
+
+    func testCreateWorktreeMovingChangesRejectsInvalidInputsAndCleanTreeBeforeStashing() async throws {
+        let destination = Git.defaultWorktreeURL(for: repo, branch: "feat/empty")
+        do {
+            _ = try await Worktree.createMovingUncommittedChanges(
+                from: repo,
+                in: repo,
+                at: destination,
+                branch: "feat/empty",
+                createBranch: true
+            )
+            XCTFail("Expected noUncommittedChanges error")
+        } catch let error as Worktree.MoveChangesError {
+            guard case .noUncommittedChanges = error else {
+                return XCTFail("Unexpected MoveChangesError: \(error)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+
+        // Add local change, then test blank branch and existing destination path (must reject without stashing).
+        try Data("dirty\n".utf8).write(to: repo.appendingPathComponent("README.md"))
+        do {
+            _ = try await Worktree.createMovingUncommittedChanges(
+                from: repo,
+                in: repo,
+                at: destination,
+                branch: "   ",
+                createBranch: true
+            )
+            XCTFail("Expected invalidBranchName error")
+        } catch let error as Worktree.MoveChangesError {
+            guard case .invalidBranchName = error else {
+                return XCTFail("Unexpected MoveChangesError: \(error)")
+            }
+        }
+
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        do {
+            _ = try await Worktree.createMovingUncommittedChanges(
+                from: repo,
+                in: repo,
+                at: destination,
+                branch: "feat/valid",
+                createBranch: true
+            )
+            XCTFail("Expected destinationAlreadyExists error")
+        } catch let error as Worktree.MoveChangesError {
+            guard case .destinationAlreadyExists = error else {
+                return XCTFail("Unexpected MoveChangesError: \(error)")
+            }
+        }
+
+        // Source repo must still have its dirty change untouched and zero stashes created.
+        let status = try await Git.status(in: repo)
+        XCTAssertEqual(status.changes.count, 1)
+        let stashes = await Git.stashes(in: repo)
+        XCTAssertTrue(stashes.isEmpty)
+    }
 }

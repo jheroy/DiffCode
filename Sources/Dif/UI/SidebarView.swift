@@ -1641,6 +1641,9 @@ private struct ProjectRow: View {
             menu.addItem(SidebarMenuBuilder.item(L("New Branch…", "新建分支…")) { store.newBranch(in: project) })
             menu.addItem(SidebarMenuBuilder.item(L("New Tag…", "新建标签…")) { store.newTag(in: project) })
             menu.addItem(SidebarMenuBuilder.item(L("New Worktree…", "新建工作树…")) { store.presentNewWorktree(for: project) })
+            menu.addItem(SidebarMenuBuilder.item(L("New Worktree & Move Changes…", "新建工作树并移动未提交改动…")) {
+                store.presentNewWorktree(for: project, moveUncommittedChanges: true)
+            })
             menu.addItem(.separator())
         }
         menu.addItem(SidebarMenuBuilder.item(L("Reveal in Finder", "在 Finder 中显示")) {
