@@ -781,7 +781,15 @@ enum AlmaWebTimelineHTMLBuilder {
                         let pres = AlmaToolRowPresentation.build(from: entry, repoRootPath: repoRootPath)
                         let hasPayload = !(entry.displayInput ?? "").isEmpty || !(entry.displayOutput ?? "").isEmpty
                         let toggled = saved?.toggledToolIDs[entry.id]
-                        let isOpen = toggled ?? ((entry.isRunning && isTurnActive) || toolDisclosureMode == .expanded)
+                        let defaultOpen: Bool = switch toolDisclosureMode {
+                        case .minimal:
+                            false
+                        case .collapsed:
+                            !entry.isFileReadWriteTool && entry.isRunning && isTurnActive
+                        case .expanded:
+                            true
+                        }
+                        let isOpen = toggled ?? defaultOpen
                         phaseHTML += renderToolRowHTML(
                             clusterID: clusterID,
                             rowID: rowID,
@@ -1704,7 +1712,6 @@ enum AlmaWebTimelineHTMLBuilder {
             return renderPanelActiveToolPanelHTML(
                 panelID: id,
                 entries: entries,
-                keepExpandedIDs: keepExpandedIDs,
                 repoRootPath: repoRootPath,
                 toolDisclosureMode: toolDisclosureMode,
                 rowStateStore: rowStateStore
@@ -1806,7 +1813,6 @@ enum AlmaWebTimelineHTMLBuilder {
                 return renderPanelActiveToolPanelHTML(
                     panelID: "ptool-single-\(item.id.uuidString)",
                     entries: [entry],
-                    keepExpandedIDs: keepExpandedWhileActive ? [item.id] : [],
                     repoRootPath: repoRootPath,
                     toolDisclosureMode: toolDisclosureMode,
                     rowStateStore: rowStateStore
@@ -2004,7 +2010,6 @@ enum AlmaWebTimelineHTMLBuilder {
                 bodyHTML += renderPanelUnifiedToolRowHTML(
                     rowID: "ptool-\(groupID)-\(entry.id)",
                     entry: entry,
-                    keepExpandedWhileActive: false,
                     style: .groupedWellRow,
                     repoRootPath: repoRootPath,
                     toolDisclosureMode: toolDisclosureMode,
@@ -2157,7 +2162,6 @@ enum AlmaWebTimelineHTMLBuilder {
             bodyHTML += renderPanelUnifiedToolRowHTML(
                 rowID: "ptool-\(groupID)-\(entry.id)",
                 entry: entry,
-                keepExpandedWhileActive: false,
                 style: .groupedWellRow,
                 repoRootPath: repoRootPath,
                 toolDisclosureMode: toolDisclosureMode,
@@ -2190,7 +2194,6 @@ enum AlmaWebTimelineHTMLBuilder {
     private static func renderPanelActiveToolPanelHTML(
         panelID: String,
         entries: [AlmaTimelineSegment.ToolCallEntry],
-        keepExpandedIDs: Set<UUID>,
         repoRootPath: String?,
         toolDisclosureMode: Settings.AgentToolDisclosureMode,
         rowStateStore: AlmaTimelineRowStateStore?
@@ -2202,7 +2205,6 @@ enum AlmaWebTimelineHTMLBuilder {
             rowsHTML += sep + renderPanelUnifiedToolRowHTML(
                 rowID: "ptool-\(panelID)-\(entry.id)",
                 entry: entry,
-                keepExpandedWhileActive: keepExpandedIDs.contains(entry.itemID),
                 style: .panelRow(isMultiRow: isMultiRow),
                 repoRootPath: repoRootPath,
                 toolDisclosureMode: toolDisclosureMode,
@@ -2221,7 +2223,6 @@ enum AlmaWebTimelineHTMLBuilder {
     private static func renderPanelUnifiedToolRowHTML(
         rowID: String,
         entry: AlmaTimelineSegment.ToolCallEntry,
-        keepExpandedWhileActive: Bool,
         style: PanelToolRowStyle,
         repoRootPath: String?,
         toolDisclosureMode: Settings.AgentToolDisclosureMode,
@@ -2244,7 +2245,7 @@ enum AlmaWebTimelineHTMLBuilder {
             switch toolDisclosureMode {
             case .minimal: false
             case .collapsed:
-                entry.isReadFileTool ? false : (isMultiRow ? entry.isRunning : (entry.isRunning || keepExpandedWhileActive))
+                entry.isFileReadWriteTool ? false : entry.isRunning
             case .expanded:
                 entry.isReadFileTool ? entry.hasOutput : (isMultiRow ? (entry.isRunning || entry.hasOutput) : true)
             }
@@ -7414,6 +7415,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             const rowsByKey = new Map();
             let collapseFloorH = 0;
             let activeCollapseAnchor = null;
+            let deferCollapseAnchorApply = false;
             const animatedUserEntryIDs = new Set();
             const pendingUserEntryIDs = new Set();
             const pendingUserEntryFallbackTimers = new Set();
@@ -7499,10 +7501,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 return 3 * inv * inv * s * y1 + 3 * inv * s * s * y2 + s * s * s;
             }
             function setCollapseFloorHeight(nextH) {
-                const clamped = Math.max(0, Math.round(nextH * 2) / 2);
+                const clamped = nextH > 0.25 ? Math.ceil(nextH) : 0;
                 collapseFloorH = clamped;
                 if (collapseFloorEl) {
-                    collapseFloorEl.style.height = clamped > 0.25 ? (clamped.toFixed(1) + 'px') : '0px';
+                    collapseFloorEl.style.height = clamped > 0 ? (clamped + 'px') : '0px';
                 }
             }
             function naturalDocumentHeight() {
@@ -7537,26 +7539,74 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 let total = 0;
                 activeCollapseSprings.forEach(function(st, k) {
                     if (excludeKey && k === excludeKey) return;
-                    if (st && !st.isGrow && !st.open && st.box && st.box.isConnected) {
+                    if (st && st.box && st.box.isConnected && ((!st.isGrow && !st.open) || (st.isGrow && st.curH > st.targetH))) {
                         total += Math.max(0, st.curH - st.targetH);
                     }
                 });
                 return total;
             }
+            function remainingActiveGrowExpansion() {
+                let total = 0;
+                activeCollapseSprings.forEach(function(st) {
+                    if (st && st.open && st.box && st.box.isConnected) {
+                        total += Math.max(0, st.targetH - st.curH);
+                    }
+                });
+                return total;
+            }
+            function effectiveBottomChaseTarget(viewH, minY) {
+                const shrink = remainingActiveCollapseShrink();
+                const rawMax = Math.max(0, document.documentElement.scrollHeight - viewH);
+                if (shrink <= 0.5) return rawMax;
+                const grow = remainingActiveGrowExpansion();
+                return Math.max(minY, Math.min(rawMax, Math.max(0, naturalDocumentHeight() - shrink + grow - viewH)));
+            }
+            function releaseCollapseAnchorIfLiveGrowth(viewH) {
+                if (!activeCollapseAnchor || activeCollapseAnchor.isManual || userDetached) return false;
+                const curNatNow = naturalDocumentHeight();
+                const remShrinkNow = remainingActiveCollapseShrink();
+                const remGrowNow = remainingActiveGrowExpansion();
+                const curScrollNow = window.scrollY || 0;
+                const viewBottomNow = curScrollNow + viewH;
+                const curOverflowNow = curNatNow - viewBottomNow;
+                const finalOverflow = (curNatNow - remShrinkNow + remGrowNow) - viewBottomNow;
+                if (finalOverflow > 1.5 && (curOverflowNow >= -0.5 || (remGrowNow > 0.5 && curScrollNow <= 0.5))) {
+                    activeCollapseAnchor = null;
+                    setCollapseFloorHeight(0);
+                    return true;
+                }
+                return false;
+            }
+            function shouldPinRunningBar(rowRect, effectiveBottomY, maxScroll) {
+                return rowRect.bottom >= effectiveBottomY - 1
+                    || (!activeCollapseAnchor && collapseFloorH <= 0.25 && maxScroll > 0.5);
+            }
             function resolveCollapseHeaderEl(box) {
                 if (!box) return null;
-                const pPanel = box.closest('.tl-p-panel');
-                if (pPanel) return pPanel.querySelector(':scope > .tl-p-hdr') || pPanel;
-                const cluster = box.closest('.tl-activity-cluster');
-                if (cluster) return cluster.querySelector(':scope > .tl-activity-hdr') || cluster;
-                const toolRow = box.closest('.tl-tool-row');
-                if (toolRow) return toolRow.querySelector(':scope > .tl-tool-hdr') || toolRow;
-                const thinkCard = box.closest('.tl-p-think');
-                if (thinkCard) return thinkCard.querySelector(':scope > .tl-p-think-pill') || thinkCard;
-                const pTool = box.closest('[data-panel-tool-id]');
-                if (pTool) return pTool.querySelector(':scope > .tl-p-tool-hdr') || pTool;
-                const outWrap = box.closest('.tl-p-output-wrap');
-                if (outWrap) return outWrap.querySelector(':scope > .tl-p-output-toggle') || outWrap;
+                if (box.classList && box.classList.contains('tl-p-output-collapse')) {
+                    const outWrap = box.closest('.tl-p-output-wrap');
+                    if (outWrap) return outWrap.querySelector(':scope > .tl-p-output-toggle') || outWrap;
+                }
+                if (box.classList && box.classList.contains('tl-p-tool-collapse')) {
+                    const pTool = box.closest('[data-panel-tool-id]');
+                    if (pTool) return pTool.querySelector(':scope > .tl-p-tool-hdr') || pTool;
+                }
+                if (box.classList && box.classList.contains('tl-tool-collapse')) {
+                    const toolRow = box.closest('.tl-tool-row');
+                    if (toolRow) return toolRow.querySelector(':scope > .tl-tool-hdr') || toolRow;
+                }
+                if (box.classList && box.classList.contains('tl-p-think-collapse')) {
+                    const thinkCard = box.closest('.tl-p-think');
+                    if (thinkCard) return thinkCard.querySelector(':scope > .tl-p-think-pill') || thinkCard;
+                }
+                if (box.classList && box.classList.contains('tl-p-collapse')) {
+                    const pPanel = box.closest('.tl-p-panel');
+                    if (pPanel) return pPanel.querySelector(':scope > .tl-p-hdr') || pPanel;
+                }
+                if (box.classList && box.classList.contains('tl-activity-body')) {
+                    const cluster = box.closest('.tl-activity-cluster');
+                    if (cluster) return cluster.querySelector(':scope > .tl-activity-hdr') || cluster;
+                }
                 const footer = box.closest('.tl-assistant-footer');
                 if (footer) return footer.querySelector(':scope .tl-files-pill') || footer;
                 const bubble = box.closest('.tl-user-bubble');
@@ -7567,48 +7617,58 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (targetH >= fromH - 0.5) return null;
                 const hdr = (headerEl && headerEl.isConnected) ? headerEl : resolveCollapseHeaderEl(box);
                 if (!hdr || !hdr.isConnected) return null;
+                if (preserveExistingAnchor) {
+                    if (activeCollapseAnchor
+                        && activeCollapseAnchor.springKey === collapseKey
+                        && activeCollapseSprings.has(activeCollapseAnchor.springKey)) {
+                        activeCollapseAnchor.boxEl = box;
+                        activeCollapseAnchor.headerEl = hdr;
+                        if (isManual) activeCollapseAnchor.isManual = true;
+                    }
+                    return activeCollapseAnchor;
+                }
                 const topInset = resolveFirstLineTopInset();
+                const viewH = window.innerHeight || 0;
                 const curScrollY = window.scrollY || 0;
                 const hdrRect = hdr.getBoundingClientRect();
                 const startTop = (typeof overrideHeaderStartTop === 'number' && Number.isFinite(overrideHeaderStartTop))
                     ? overrideHeaderStartTop
                     : hdrRect.top;
+                if (!isManual && (userDetached || (viewH > 0 && startTop >= viewH - 0.5))) {
+                    return activeCollapseAnchor;
+                }
                 initialPlacementGen++;
                 if (isManual) {
                     userDetached = true;
-                    stopBottomChase();
                     unpinRunningBar();
                 }
                 if (activeCollapseAnchor
                     && activeCollapseAnchor.springKey
-                    && activeCollapseSprings.has(activeCollapseAnchor.springKey)) {
-                    if (preserveExistingAnchor && activeCollapseAnchor.springKey === collapseKey) {
-                        activeCollapseAnchor.boxEl = box;
-                        activeCollapseAnchor.headerEl = hdr;
-                        if (isManual) activeCollapseAnchor.isManual = true;
+                    && activeCollapseSprings.has(activeCollapseAnchor.springKey)
+                    && activeCollapseAnchor.springKey !== collapseKey
+                    && activeCollapseAnchor.headerEl
+                    && activeCollapseAnchor.headerEl.isConnected) {
+                    const existingDocY = curScrollY + activeCollapseAnchor.headerEl.getBoundingClientRect().top;
+                    const newDocY = curScrollY + startTop;
+                    if (existingDocY <= newDocY + 0.5) {
+                        if (isManual) stopBottomChase();
                         return activeCollapseAnchor;
                     }
-                    if (activeCollapseAnchor.springKey !== collapseKey
-                        && activeCollapseAnchor.headerEl
-                        && activeCollapseAnchor.headerEl.isConnected) {
-                        const existingDocY = curScrollY + activeCollapseAnchor.headerEl.getBoundingClientRect().top;
-                        const newDocY = curScrollY + startTop;
-                        if (existingDocY <= newDocY + 0.5) {
-                            return activeCollapseAnchor;
-                        }
-                    }
                 }
+                stopBottomChase();
                 const curDomH = box ? box.getBoundingClientRect().height : targetH;
                 const remainingShrink = Math.max(0, curDomH - targetH) + remainingActiveCollapseShrink(collapseKey);
                 const natContentBottomAfter = Math.max(0, naturalContentBottomDocY() - remainingShrink);
                 const headerAboveViewport = startTop < (topInset - 0.5);
                 const minRowH = Math.max(24, hdrRect.height || 32);
                 const viewportWouldBeBlank = curScrollY > 0.5 && natContentBottomAfter < (curScrollY + minRowH) - 0.5;
-                const alignHeader = headerAboveViewport || viewportWouldBeBlank;
+                const anchorBottomEdge = !isManual && headerAboveViewport && !viewportWouldBeBlank;
+                const alignHeader = !anchorBottomEdge && (headerAboveViewport || viewportWouldBeBlank);
                 activeCollapseAnchor = {
                     boxEl: box,
                     headerEl: hdr,
                     springKey: collapseKey || '',
+                    anchorBottomEdge: anchorBottomEdge,
                     alignHeader: alignHeader,
                     headerStartTop: startTop,
                     targetHeaderTop: alignHeader ? topInset : startTop,
@@ -7618,17 +7678,39 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 };
                 return activeCollapseAnchor;
             }
-            function applyCollapseAnchorProgress(progress) {
+            function clearCollapseAnchorForUserScroll() {
+                activeCollapseAnchor = null;
+                reclaimExcessCollapseFloor();
+            }
+            function detachFromBottomForUser(notifyMetrics) {
+                userDetached = true;
+                window.__difIsScrollingToBottom = false;
+                clearCollapseAnchorForUserScroll();
+                stopBottomChase();
+                unpinRunningBar();
+                if (notifyMetrics) scheduleMetrics();
+            }
+            function applyCollapseAnchorProgress(progress, shrunkPx) {
                 if (!activeCollapseAnchor) return false;
+                if (window.__difIsProgrammaticScrolling || (!activeCollapseAnchor.isManual && userDetached)) {
+                    clearCollapseAnchorForUserScroll();
+                    return false;
+                }
                 const hdr = activeCollapseAnchor.headerEl;
                 if (!hdr || !hdr.isConnected) {
-                    activeCollapseAnchor = null;
+                    clearCollapseAnchorForUserScroll();
                     return false;
                 }
                 const p = Math.max(0, Math.min(1, progress));
-                const desiredHdrTop = activeCollapseAnchor.alignHeader
-                    ? (activeCollapseAnchor.headerStartTop + (activeCollapseAnchor.targetHeaderTop - activeCollapseAnchor.headerStartTop) * p)
-                    : activeCollapseAnchor.headerStartTop;
+                let desiredHdrTop = activeCollapseAnchor.headerStartTop;
+                if (activeCollapseAnchor.anchorBottomEdge) {
+                    const deltaH = (typeof shrunkPx === 'number' && Number.isFinite(shrunkPx))
+                        ? Math.max(0, shrunkPx)
+                        : Math.max(0, activeCollapseAnchor.fromH - activeCollapseAnchor.targetH) * p;
+                    desiredHdrTop = activeCollapseAnchor.headerStartTop + deltaH;
+                } else if (activeCollapseAnchor.alignHeader) {
+                    desiredHdrTop = activeCollapseAnchor.headerStartTop + (activeCollapseAnchor.targetHeaderTop - activeCollapseAnchor.headerStartTop) * p;
+                }
                 const curScrollY = window.scrollY || 0;
                 const hdrRect = hdr.getBoundingClientRect();
                 const hdrDocY = curScrollY + hdrRect.top;
@@ -7648,6 +7730,19 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     window.scrollTo({ top: clampedScrollY, behavior: 'auto' });
                 }
                 return true;
+            }
+            function syncActiveCollapseAnchor(anchorSt, isFinished) {
+                if (!activeCollapseAnchor) return false;
+                const baseFrom = activeCollapseAnchor.fromH;
+                const baseTarget = activeCollapseAnchor.targetH;
+                const resolvedSt = anchorSt !== undefined
+                    ? anchorSt
+                    : (activeCollapseAnchor.springKey ? activeCollapseSprings.get(activeCollapseAnchor.springKey) : null);
+                const curH = (resolvedSt && !resolvedSt.isGrow && !isFinished) ? resolvedSt.curH : baseTarget;
+                const shrunkPx = Math.max(0, baseFrom - curH);
+                const span = baseFrom - baseTarget;
+                const progress = span > 0.5 ? Math.max(0, Math.min(1, shrunkPx / span)) : 1;
+                return applyCollapseAnchorProgress(progress, shrunkPx);
             }
             const USER_ENTRY_CLASSES = [
                 'tl-user-enter-float',
@@ -7764,13 +7859,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 spacer.style.height = (isFinal ? nextH : nextH.toFixed(2)) + 'px';
 
                 if (activeCollapseAnchor) {
-                    const anchorSt = activeCollapseAnchor.springKey ? activeCollapseSprings.get(activeCollapseAnchor.springKey) : null;
-                    let curP = 1;
-                    if (anchorSt && !anchorSt.isGrow) {
-                        const span = anchorSt.fromH - anchorSt.targetH;
-                        curP = span > 0.5 ? Math.max(0, Math.min(1, (anchorSt.fromH - anchorSt.curH) / span)) : 1;
-                    }
-                    applyCollapseAnchorProgress(curP);
+                    syncActiveCollapseAnchor();
                 } else if (collapseFloorH > 0.25) {
                     const newNatDocH = naturalDocumentHeight();
                     const natDelta = newNatDocH - prevNatDocH;
@@ -7979,9 +8068,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const docH = naturalDocumentHeight();
                 const maxScroll = Math.max(0, docH - viewH);
                 const rowRect = row.getBoundingClientRect();
-                const nearBottom = !userDetached && (isNearBottomNow() || chaseRaf !== 0 || !!window.__difIsChasingBottom || !!window.__difIsScrollingToBottom);
-                const hasFloor = collapseFloorH > 0.25;
-                const shouldPin = nearBottom && viewH > 0 && (hasFloor ? rowRect.bottom >= effectiveBottomY - 1 : (maxScroll > 0.5 || rowRect.bottom >= effectiveBottomY - 1));
+                const curScrollY = window.scrollY || 0;
+                const nearBottomAfterCollapse = ((docH - remainingActiveCollapseShrink()) - (curScrollY + viewH)) <= 48;
+                const nearBottom = !userDetached && (isNearBottomNow() || nearBottomAfterCollapse || chaseRaf !== 0 || !!window.__difIsChasingBottom || !!window.__difIsScrollingToBottom);
+                const shouldPin = nearBottom && viewH > 0 && shouldPinRunningBar(rowRect, effectiveBottomY, maxScroll);
                 if (shouldPin) {
                     const wasPinned = runBarFlipState.pinned;
                     const prevVisualTop = !wasPinned ? bar.getBoundingClientRect().top : 0;
@@ -8004,7 +8094,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         const barH = runBarFlipState.naturalH || bar.getBoundingClientRect().height || 22;
                         const targetTop = effectiveBottomY - barH;
                         const shift = targetTop - prevVisualTop;
-                        if (Math.abs(shift) > 0.8 || runBarFlipState.raf) {
+                        if (activeCollapseSprings.size === 0 && (Math.abs(shift) > 0.8 || runBarFlipState.raf)) {
                             runBarFlipState.offsetY = prevVisualTop - targetTop;
                             startRunBarFlip();
                         } else {
@@ -8018,7 +8108,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         const prevVisualTop = bar.getBoundingClientRect().top;
                         unpinRunningBar();
                         bar.style.transform = '';
-                        if (!userDetached) {
+                        if (!userDetached && activeCollapseSprings.size === 0) {
                             const natTop = bar.getBoundingClientRect().top;
                             const delta = prevVisualTop - natTop;
                             if (Math.abs(delta) > 0.6 || runBarFlipState.raf) {
@@ -8077,8 +8167,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const docH = naturalDocumentHeight();
                 const maxScroll = Math.max(0, docH - viewH);
                 const rowRect = row.getBoundingClientRect();
-                const hasFloor = collapseFloorH > 0.25;
-                const shouldPin = !userDetached && !!allowPin && viewH > 0 && (hasFloor ? rowRect.bottom >= effectiveBottomY - 1 : (maxScroll > 0.5 || rowRect.bottom >= effectiveBottomY - 1));
+                const shouldPin = !userDetached && !!allowPin && viewH > 0 && shouldPinRunningBar(rowRect, effectiveBottomY, maxScroll);
 
                 if (shouldPin) {
                     const rowPadTop = parseFloat(row.style.paddingTop || '0') || 0;
@@ -8090,7 +8179,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     bar.style.bottom = spacerH.toFixed(1) + 'px';
                     runBarFlipState.pinned = true;
                     const targetTop = effectiveBottomY - barH;
-                    if (sameTurn) {
+                    if (sameTurn && activeCollapseSprings.size === 0) {
                         const shift = targetTop - prevBarInfo.visualTop;
                         if ((Math.abs(shift) > 0.8 && !prevBarInfo.wasPinned) || runBarFlipState.raf) {
                             runBarFlipState.offsetY = prevBarInfo.visualTop - targetTop;
@@ -8107,7 +8196,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 } else {
                     unpinRunningBar();
                     bar.style.transform = '';
-                    if (sameTurn && !userDetached) {
+                    if (sameTurn && !userDetached && activeCollapseSprings.size === 0) {
                         const natTop = bar.getBoundingClientRect().top;
                         const delta = prevBarInfo.visualTop - natTop;
                         if (Math.abs(delta) > 0.6 && Math.abs(delta) <= 120) {
@@ -8374,15 +8463,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
             function stepCollapseSprings(now) {
                 collapseSpringRaf = 0;
                 let anyActive = false;
-                let finishedGrow = false;
                 const prevDocH = document.documentElement.scrollHeight;
                 const prevNatDocH = naturalDocumentHeight();
+                const prevFloorAtStart = collapseFloorH;
                 const viewH = window.innerHeight || 0;
                 const prevScrollY = window.scrollY || 0;
                 const prevMaxScroll = Math.max(0, prevDocH - viewH);
-                const wasScrollAtBottom = !userDetached && collapseFloorH <= 0.25 && Math.abs(prevMaxScroll - prevScrollY) <= 2.5;
-                const wasNearBottomForSprings = !userDetached && collapseFloorH <= 0.25 && (wasScrollAtBottom || chaseRaf !== 0 || !!window.__difIsChasingBottom || isNearBottomNow());
-                const maxScrollForGrow = Math.max(0, prevDocH - viewH);
+                const wasAtDocBottom = !userDetached && Math.abs(prevMaxScroll - prevScrollY) <= 2.5;
+                const wasScrollAtBottom = wasAtDocBottom && prevFloorAtStart <= 0.25;
+                const wasNearBottomForSprings = !userDetached && prevFloorAtStart <= 0.25 && (wasScrollAtBottom || chaseRaf !== 0 || !!window.__difIsChasingBottom || isNearBottomNow());
+                const maxScrollForGrow = Math.max(0, prevNatDocH - viewH);
                 const entriesToStep = [];
                 activeCollapseSprings.forEach(function(st, key) {
                     if (!st.box || !st.box.isConnected) {
@@ -8393,17 +8483,28 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         return;
                     }
                     if (st.isGrow) {
-                        if (st.curH <= st.targetH + 0.5) {
-                            const rawPT = parseFloat(st.box.style.paddingTop);
-                            const rawPB = parseFloat(st.box.style.paddingBottom);
-                            const curPadY = (Number.isFinite(rawPT) ? rawPT : st.natPadTop)
-                                + (Number.isFinite(rawPB) ? rawPB : st.natPadBot);
-                            const liveTargetH = (st.rowEl ? st.topSpacing : 0)
-                                + (st.box.scrollHeight - curPadY + st.natPadTop + st.natPadBot)
-                                + st.borderY;
-                            if (liveTargetH > st.targetH + 1.5 || (liveTargetH < st.targetH - 1.5 && liveTargetH > st.curH + 0.5)) {
-                                st.targetH = Math.max(0, liveTargetH);
+                        const rawPT = parseFloat(st.box.style.paddingTop);
+                        const rawPB = parseFloat(st.box.style.paddingBottom);
+                        const curPadY = (Number.isFinite(rawPT) ? rawPT : st.natPadTop)
+                            + (Number.isFinite(rawPB) ? rawPB : st.natPadBot);
+                        let contentSpanH = st.box.scrollHeight - curPadY;
+                        if (st.box.scrollHeight <= st.box.clientHeight + 1 && st.box.firstElementChild) {
+                            const firstChild = st.box.firstElementChild;
+                            const lastChild = st.box.lastElementChild || firstChild;
+                            const firstMT = parseFloat(getComputedStyle(firstChild).marginTop) || 0;
+                            const lastMB = parseFloat(getComputedStyle(lastChild).marginBottom) || 0;
+                            const span = (lastChild.getBoundingClientRect().bottom + lastMB)
+                                - (firstChild.getBoundingClientRect().top - firstMT);
+                            if (Number.isFinite(span) && span >= 0) {
+                                contentSpanH = span;
                             }
+                        }
+                        const liveTargetH = (st.rowEl ? st.topSpacing : 0)
+                            + (contentSpanH + st.natPadTop + st.natPadBot)
+                            + st.borderY;
+                        if (Math.abs(liveTargetH - st.targetH) > 1.5) {
+                            st.targetH = Math.max(0, liveTargetH);
+                            if (st.curH > st.targetH && st.vel > 0) st.vel = 0;
                         }
                     } else {
                         const inner = st.box.firstElementChild;
@@ -8413,11 +8514,12 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     }
                     entriesToStep.push([key, st]);
                 });
-                let anchorSpringState = null;
-                let anchorSpringFinished = false;
+                const computedSteps = [];
+                let plannedShrink = 0;
                 for (let i = 0; i < entriesToStep.length; i++) {
                     const key = entriesToStep[i][0];
                     const st = entriesToStep[i][1];
+                    const prevAppliedH = st.curH;
                     let omega = st.omega || 8.2;
                     if (st.adaptiveGrowOmega) {
                         omega = (maxScrollForGrow > 0.5 && !userDetached) ? 13.0 : 22.0;
@@ -8434,12 +8536,29 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     }
                     const diff = st.targetH - st.curH;
                     const velThresh = 10 * (omega / 8.2);
-                    if ((Math.abs(diff) <= 0.5 && Math.abs(st.vel) < velThresh) || document.hidden) {
+                    const isDone = (Math.abs(diff) <= 0.5 && Math.abs(st.vel) < velThresh) || document.hidden;
+                    const effectiveNextH = isDone ? st.targetH : st.curH;
+                    if (prevAppliedH > effectiveNextH) {
+                        plannedShrink += (prevAppliedH - effectiveNextH);
+                    }
+                    computedSteps.push([key, st, isDone]);
+                }
+                // Pre-extend collapse floor BEFORE shrinking DOM heights so WebKit never synchronously
+                // clamps window.scrollY upward mid-frame before applyCollapseAnchorProgress runs.
+                if (activeCollapseAnchor && prevScrollY > 0.5 && plannedShrink > 0.1) {
+                    setCollapseFloorHeight(collapseFloorH + plannedShrink + 2);
+                }
+                let anchorSpringState = null;
+                let anchorSpringFinished = false;
+                for (let i = 0; i < computedSteps.length; i++) {
+                    const key = computedSteps[i][0];
+                    const st = computedSteps[i][1];
+                    const isDone = computedSteps[i][2];
+                    if (isDone) {
                         if (activeCollapseAnchor && activeCollapseAnchor.springKey === key) {
                             anchorSpringState = st;
                             anchorSpringFinished = true;
                         }
-                        if (st.isGrow) finishedGrow = true;
                         clearGrowBoxStyles(st);
                         activeCollapseSprings.delete(key);
                         scheduleMetrics();
@@ -8468,7 +8587,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         if (st.keepOpacity) {
                             st.box.style.opacity = '1';
                         } else {
-                            const refH = Math.max(12, st.open ? st.targetH : st.fromH);
+                            const baseFromH = (typeof st.origFromH === 'number' && st.origFromH > 0) ? st.origFromH : st.fromH;
+                            const refH = Math.max(12, st.open ? st.targetH : baseFromH);
                             const frac = Math.max(0, Math.min(1, st.curH / refH));
                             st.box.style.opacity = (st.open ? Math.pow(frac, 0.55) : Math.pow(frac, 0.35)).toFixed(3);
                         }
@@ -8483,22 +8603,14 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (natDelta > 0.1 && collapseFloorH > 0.25) {
                     consumeCollapseFloorForGrowth(natDelta);
                 }
+                const consumedFloorToZero = wasAtDocBottom && prevFloorAtStart > 0.25 && collapseFloorH <= 0.25;
                 let anchorJustFinishedNonManual = false;
                 if (activeCollapseAnchor) {
-                    const natOverflowAfterCollapse = (naturalDocumentHeight() - remainingActiveCollapseShrink()) - ((window.scrollY || 0) + viewH);
-                    if (!activeCollapseAnchor.isManual && !userDetached && natOverflowAfterCollapse > 1.5 && remainingActiveCollapseShrink() <= 0.5) {
-                        activeCollapseAnchor = null;
-                        setCollapseFloorHeight(0);
+                    if (releaseCollapseAnchorIfLiveGrowth(viewH)) {
                         anchorJustFinishedNonManual = true;
                     } else {
-                        let progress = 1;
-                        if (anchorSpringState && !anchorSpringFinished) {
-                            const origFrom = (typeof anchorSpringState.origFromH === 'number') ? anchorSpringState.origFromH : anchorSpringState.fromH;
-                            const span = origFrom - anchorSpringState.targetH;
-                            progress = span > 0.5 ? Math.max(0, Math.min(1, (origFrom - anchorSpringState.curH) / span)) : 1;
-                        }
-                        applyCollapseAnchorProgress(progress);
-                        if (anchorSpringFinished || !activeCollapseSprings.has(activeCollapseAnchor.springKey)) {
+                        syncActiveCollapseAnchor(anchorSpringState, anchorSpringFinished);
+                        if (activeCollapseAnchor && (anchorSpringFinished || !activeCollapseSprings.has(activeCollapseAnchor.springKey))) {
                             const prevWasManual = !!activeCollapseAnchor.isManual;
                             let nextKey = null;
                             let nextSt = null;
@@ -8528,16 +8640,21 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (!activeCollapseAnchor) {
                     const natMaxScrollNow = Math.max(0, naturalDocumentHeight() - viewH);
                     const curScrollAfter = window.scrollY || 0;
-                    if (!userDetached && (natMaxScrollNow > curScrollAfter + 1.5) && (wasNearBottomForSprings || anchorJustFinishedNonManual)) {
+                    if (!userDetached && (natMaxScrollNow > curScrollAfter + 0.5) && (wasNearBottomForSprings || anchorJustFinishedNonManual || consumedFloorToZero)) {
                         if (collapseFloorH > 0.25) {
                             setCollapseFloorHeight(0);
                         }
-                        const targetBottom = Math.max(0, document.documentElement.scrollHeight - viewH);
-                        if (!window.__difIsScrollingToBottom) {
-                            if (wasScrollAtBottom && (targetBottom - curScrollAfter) <= 6) {
+                        const targetBottom = effectiveBottomChaseTarget(viewH, curScrollAfter);
+                        if (!window.__difIsScrollingToBottom && targetBottom > curScrollAfter + 0.1) {
+                            const stepDist = targetBottom - curScrollAfter;
+                            const syncMaxStep = Math.max(40, Math.max(0, natDelta) + 4);
+                            const canLockSync = ((wasScrollAtBottom || consumedFloorToZero) && stepDist <= syncMaxStep)
+                                || (anchorJustFinishedNonManual && stepDist <= 14);
+                            if (canLockSync) {
                                 lastScrollTop = targetBottom;
                                 chasePos = targetBottom;
                                 chaseTarget = targetBottom;
+                                chaseVel = 0;
                                 programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 160);
                                 window.scrollTo({ top: targetBottom, behavior: 'auto' });
                             } else if (!chaseRaf) {
@@ -8554,6 +8671,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                     lastScrollTop = newMaxScroll;
                                     chasePos = newMaxScroll;
                                     chaseTarget = newMaxScroll;
+                                    chaseVel = 0;
                                     programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 160);
                                     window.scrollTo({ top: newMaxScroll, behavior: 'auto' });
                                 } else if (!chaseRaf) {
@@ -8570,10 +8688,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         }
                     }
                 }
-                if (finishedGrow || !activeCollapseAnchor) {
-                    syncRunningBarPinOnly();
-                    syncContentClipForPinnedBar();
-                }
+                syncRunningBarPinOnly();
+                syncContentClipForPinnedBar();
                 if (anyActive) {
                     collapseSpringRaf = requestAnimationFrame(stepCollapseSprings);
                 }
@@ -8604,21 +8720,15 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const naturalBoxH = box.getBoundingClientRect().height;
                 const targetH = (rowEl ? topSpacing : 0) + naturalBoxH;
                 if (document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) || targetH < 1 || Math.abs(targetH - fromH) < 0.5) {
-                    const wasNearBottomBeforeSnap = !userDetached && isNearBottomNow();
                     if (growKey) activeCollapseSprings.delete(growKey);
                     clearGrowBoxStyles({ box: box, rowEl: rowEl, topSpacing: topSpacing, sepEl: sepEl });
-                    if (wasNearBottomBeforeSnap && !window.__difIsScrollingToBottom) {
-                        const snapMax = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
-                        lastScrollTop = snapMax;
-                        chasePos = snapMax;
-                        chaseTarget = snapMax;
-                        programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 140);
-                        window.scrollTo({ top: snapMax, behavior: 'auto' });
-                    }
                     scheduleMetrics();
                     return;
                 }
                 const initFrac = targetH > 0.5 ? Math.max(0, Math.min(1, fromH / targetH)) : 0;
+                const keepGrowLastAt = (existing && existing.isGrow && typeof existing.lastAt === 'number')
+                    ? existing.lastAt
+                    : performance.now();
                 const springMeta = {
                     box: box,
                     rowEl: rowEl,
@@ -8638,7 +8748,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     isGrow: true,
                     adaptiveGrowOmega: true,
                     keepOpacity: keepOpacity,
-                    lastAt: performance.now()
+                    lastAt: keepGrowLastAt
                 };
                 box.classList.add('animating');
                 box.style.transition = 'none';
@@ -8654,7 +8764,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 box.style.opacity = keepOpacity ? '1' : (fromH <= 0.3 ? 0 : Math.min(1, Math.pow(initFrac, 0.38))).toFixed(3);
                 if (sepEl) sepEl.style.opacity = Math.min(1, initFrac * 2.0).toFixed(3);
-                const maxScrollNow = Math.max(0, document.documentElement.scrollHeight - (window.innerHeight || 0));
+                const maxScrollNow = Math.max(0, naturalDocumentHeight() - (window.innerHeight || 0));
                 springMeta.omega = (maxScrollNow > 0.5 && !userDetached) ? 13.0 : 22.0;
                 activeCollapseSprings.set(growKey, springMeta);
                 if (!collapseSpringRaf) {
@@ -8667,14 +8777,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const inner = box.firstElementChild;
                 if (!inner) return;
                 const existing = collapseKey ? activeCollapseSprings.get(collapseKey) : null;
+                const sameDirExisting = !!(existing && !existing.isGrow && existing.open === shouldOpen);
+                const effectiveManual = !!(isManual || (sameDirExisting && existing.isManual));
                 const fromH = (typeof knownFromHeight === 'number')
                     ? knownFromHeight
                     : (existing ? existing.curH : box.getBoundingClientRect().height);
-                const baseOrigFromH = (existing && typeof existing.origFromH === 'number' && existing.open === shouldOpen)
+                const baseOrigFromH = (sameDirExisting && typeof existing.origFromH === 'number')
                     ? Math.max(existing.origFromH, fromH)
                     : fromH;
                 const origFromH = baseOrigFromH;
-                const startVel = existing ? existing.vel : 0;
+                const startVel = sameDirExisting ? existing.vel : 0;
                 // Lock pre-collapse visual height and .animating BEFORE any layout read so toggling off .open
                 // never momentarily collapses scrollHeight and causes WebKit to clamp window.scrollY downward.
                 box.classList.add('animating');
@@ -8686,7 +8798,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const overrideHdrTop = (anchorOpts && typeof anchorOpts.beforeHeaderTop === 'number') ? anchorOpts.beforeHeaderTop : undefined;
                 const preserveAnchor = !!(anchorOpts && anchorOpts.preserveExistingAnchor);
                 if (!shouldOpen && fromH > targetH + 0.5) {
-                    planCollapseAnchorForBox(box, anchorHeaderEl, key, origFromH, targetH, !!isManual, overrideHdrTop, preserveAnchor);
+                    planCollapseAnchorForBox(box, anchorHeaderEl, key, origFromH, targetH, effectiveManual, overrideHdrTop, preserveAnchor);
                 } else if (shouldOpen && activeCollapseAnchor && activeCollapseAnchor.springKey === key) {
                     activeCollapseAnchor = null;
                 }
@@ -8696,19 +8808,35 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     box.style.height = '';
                     box.style.opacity = '';
                     box.classList.remove('animating');
-                    if (activeCollapseAnchor && activeCollapseAnchor.springKey === key) {
+                    if (activeCollapseAnchor && activeCollapseAnchor.springKey === key && !deferCollapseAnchorApply) {
                         applyCollapseAnchorProgress(1);
                         activeCollapseAnchor = null;
                     }
                     scheduleMetrics();
                     return;
                 }
-                box.style.opacity = (keepOpacity || fromH > 0.5 ? 1 : 0) + '';
-                if (activeCollapseAnchor && activeCollapseAnchor.springKey === key && !preserveAnchor) {
+                if (keepOpacity) {
+                    box.style.opacity = '1';
+                } else {
+                    const refH = Math.max(12, shouldOpen ? targetH : origFromH);
+                    const frac = Math.max(0, Math.min(1, fromH / refH));
+                    box.style.opacity = (shouldOpen ? Math.pow(frac, 0.55) : Math.pow(frac, 0.35)).toFixed(3);
+                }
+                if (activeCollapseAnchor && activeCollapseAnchor.springKey === key && !preserveAnchor && !deferCollapseAnchorApply) {
                     applyCollapseAnchorProgress(0);
                 }
                 const isSendAuto = !!(anchorOpts && anchorOpts.isSendAutoCollapse);
-                const omega = (existing && existing.omega > 12) ? existing.omega : (isManual ? 16.4 : (isSendAuto ? 13.0 : 5.8));
+                const isToolAuto = (typeof key === 'string') && (key.indexOf('ptool:') === 0 || key.indexOf('tool:') === 0 || key.indexOf('pout:') === 0);
+                const maxScrollForCollapse = Math.max(0, naturalDocumentHeight() - (window.innerHeight || 0));
+                const toolMatchedOmega = (maxScrollForCollapse > 0.5 && !userDetached) ? 13.0 : 22.0;
+                const omega = effectiveManual
+                    ? 16.4
+                    : ((sameDirExisting && typeof existing.omega === 'number')
+                        ? existing.omega
+                        : (isSendAuto ? 13.0 : ((shouldOpen || isToolAuto) ? toolMatchedOmega : 5.8)));
+                const keepLastAt = (sameDirExisting && typeof existing.lastAt === 'number')
+                    ? existing.lastAt
+                    : performance.now();
                 activeCollapseSprings.set(key, {
                     box: box,
                     curH: fromH,
@@ -8717,9 +8845,10 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     targetH: targetH,
                     vel: startVel,
                     open: shouldOpen,
+                    isManual: effectiveManual,
                     omega: omega,
                     keepOpacity: !!keepOpacity,
-                    lastAt: performance.now()
+                    lastAt: keepLastAt
                 });
                 if (!collapseSpringRaf) {
                     collapseSpringRaf = requestAnimationFrame(stepCollapseSprings);
@@ -8853,12 +8982,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 userDetached = false;
                 chaseTargetDirty = true;
                 const viewHInit = window.innerHeight || 0;
-                const shrinkInit = remainingActiveCollapseShrink();
-                const rawMaxInit = Math.max(0, document.documentElement.scrollHeight - viewHInit);
                 const curYInit = window.scrollY || 0;
-                chaseTarget = shrinkInit > 0.5
-                    ? Math.max(curYInit, Math.min(rawMaxInit, Math.max(0, naturalDocumentHeight() - shrinkInit - viewHInit)))
-                    : rawMaxInit;
+                chaseTarget = effectiveBottomChaseTarget(viewHInit, curYInit);
                 if (document.hidden) {
                     stopBottomChase();
                     lastScrollTop = chaseTarget;
@@ -8910,11 +9035,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     chaseLastAt = now;
                     if (chaseTargetDirty || activeCollapseSprings.size > 0 || spacerAnimState.raf !== 0) {
                         const viewHChase = window.innerHeight || 0;
-                        const shrinkChase = remainingActiveCollapseShrink();
-                        const rawMaxChase = Math.max(0, document.documentElement.scrollHeight - viewHChase);
-                        chaseTarget = shrinkChase > 0.5
-                            ? Math.max(chasePos, Math.min(rawMaxChase, Math.max(0, naturalDocumentHeight() - shrinkChase - viewHChase)))
-                            : rawMaxChase;
+                        chaseTarget = effectiveBottomChaseTarget(viewHChase, chasePos);
                         chaseTargetDirty = false;
                     }
                     const target = chaseTarget;
@@ -9115,12 +9236,16 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
 
             window.addEventListener('wheel', function(e){
                 lastUserInputScrollAt = Date.now();
-                if (e.deltaY < -0.5) {
-                    const tb = e.target && e.target.closest ? e.target.closest('.tl-p-think-box') : null;
-                    if (tb && tb.scrollTop > 0.5) return;
-                    userDetached = true;
-                    stopBottomChase();
-                    unpinRunningBar();
+                const tb = e.target && e.target.closest ? e.target.closest('.tl-p-think-box, .tl-p-well-box, .tl-tool-well') : null;
+                const innerCanScroll = tb && (
+                    (e.deltaY < -0.05 && tb.scrollTop > 0.5)
+                    || (e.deltaY > 0.05 && (tb.scrollHeight - tb.clientHeight - tb.scrollTop) > 0.5)
+                );
+                if (innerCanScroll) return;
+                if (e.deltaY < -0.05) {
+                    detachFromBottomForUser(false);
+                } else if (e.deltaY > 0.05) {
+                    clearCollapseAnchorForUserScroll();
                 }
             }, { passive: true });
 
@@ -9129,9 +9254,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const now = Date.now();
                 const recentUserInput = (now - lastUserInputScrollAt) < 420 && (now - lastResizeAt) > 220;
                 if (recentUserInput && now > programmaticScrollUntil && !window.__difIsScrollingToBottom && !window.__difIsChasingBottom && !window.__difIsProgrammaticScrolling && cur + 2 < lastScrollTop) {
-                    userDetached = true;
-                    stopBottomChase();
-                    unpinRunningBar();
+                    detachFromBottomForUser(false);
                 } else if (!userDetached) {
                     syncRunningBarPinOnly();
                 }
@@ -9205,14 +9328,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 if (preserveCollapseAnchor) {
                     window.__difIsScrollingToBottom = false;
                     if (activeCollapseAnchor) {
-                        const anchorSt = activeCollapseAnchor.springKey ? activeCollapseSprings.get(activeCollapseAnchor.springKey) : null;
-                        let curP = 1;
-                        if (anchorSt && !anchorSt.isGrow) {
-                            const origFrom = (typeof anchorSt.origFromH === 'number') ? anchorSt.origFromH : anchorSt.fromH;
-                            const span = origFrom - anchorSt.targetH;
-                            curP = span > 0.5 ? Math.max(0, Math.min(1, (origFrom - anchorSt.curH) / span)) : 0;
-                        }
-                        applyCollapseAnchorProgress(curP);
+                        syncActiveCollapseAnchor();
                     }
                     syncRunningBarPinOnly();
                     syncContentClipForPinnedBar();
@@ -9617,6 +9733,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                 const el = (citeMatch && citeMatch.rowEl) || preferredEl;
                 if (!el) return;
                 userDetached = true;
+                clearCollapseAnchorForUserScroll();
                 clearJumpCitationHighlight();
 
                 if (citeMatch && citeMatch.range) {
@@ -9990,20 +10107,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         syncRunningTimerEngine();
                     }
                 },
-                markUserDetached: function() {
-                    userDetached = true;
-                    window.__difIsScrollingToBottom = false;
-                    stopBottomChase();
-                    unpinRunningBar();
-                    scheduleMetrics();
-                },
-                onUserCancelledScroll: function() {
-                    userDetached = true;
-                    window.__difIsScrollingToBottom = false;
-                    stopBottomChase();
-                    unpinRunningBar();
-                    scheduleMetrics();
-                },
+                markUserDetached: function() { detachFromBottomForUser(true); },
+                onUserCancelledScroll: function() { detachFromBottomForUser(true); },
                 applyPatch: function(patch) {
                     try {
                     if (typeof patch.threadID === 'string') {
@@ -10139,15 +10244,22 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                     }
                     const reducedMotion = document.hidden || (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
                     const spacerWillShrink = !!(patch.geometry && typeof patch.geometry.bottomSpacerHeight === 'number' && patch.geometry.bottomSpacerHeight < (spacerAnimState.curH - 0.5));
+                    const nearBottomClampRisk = (prePatchScrollY + prePatchViewH) >= (prePatchNatDocH - 400)
+                        || (patch.removals && patch.removals.length > 0)
+                        || collapseFloorH > 0.25
+                        || !!activeCollapseAnchor
+                        || spacerWillShrink;
                     const hasScrollClampGuard = !patch.threadChanged
                         && !patch.initialPlacement
                         && prePatchScrollY > 0.5
+                        && nearBottomClampRisk
                         && ((patch.removals && patch.removals.length > 0) || (patch.upserts && patch.upserts.length > 0) || spacerWillShrink);
                     const prevFloorBeforeGuard = collapseFloorH;
-                    const guardFloorTarget = hasScrollClampGuard ? (Math.round((collapseFloorH + prePatchDocH) * 2) / 2) : 0;
+                    const guardFloorTarget = hasScrollClampGuard ? Math.ceil(collapseFloorH + prePatchDocH) : 0;
                     if (hasScrollClampGuard) {
                         setCollapseFloorHeight(guardFloorTarget);
                     }
+                    deferCollapseAnchorApply = true;
                     if (patch.geometry) {
                         geometryLayoutConfig = {
                             modeMaxContentWidth: patch.geometry.modeMaxContentWidth || 0,
@@ -10531,10 +10643,18 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 } else if (body && activeCollapseSprings.has('cluster:' + cid)) {
                                     const ex = activeCollapseSprings.get('cluster:' + cid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(body, nowOpen, ex.curH, 'cluster:' + cid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
+                                        animateCollapseBox(body, nowOpen, ex.curH, 'cluster:' + cid, !!ex.isManual, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
+                            function handoffGrowToCollapse(growMap, growPrefix, id, prevH, hdr, fallbackHdrH) {
+                                const growPrev = growMap.get(id);
+                                if (!growPrev) return prevH;
+                                const hdrH = hdr ? hdr.getBoundingClientRect().height : fallbackHdrH;
+                                growMap.delete(id);
+                                activeCollapseSprings.delete(growPrefix + id);
+                                return Math.min(prevH, Math.max(0, growPrev.curH - hdrH));
+                            }
                             el.querySelectorAll('.tl-tool-row[data-tool-row-id]').forEach(function(tr){
                                 const tid = tr.getAttribute('data-tool-row-id');
                                 const box = tr.querySelector(':scope > .tl-tool-collapse');
@@ -10544,12 +10664,13 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const nowOpen = tr.classList.contains('open');
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
                                 if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
+                                    const fromCollapseH = !nowOpen ? handoffGrowToCollapse(prevTextToolSprings, 'grow-trow:', tid, prev.h, hdr, 28) : prev.h;
                                     const keepAnchor = (prev.wasOpen === nowOpen) && activeCollapseSprings.has('tool:' + tid);
-                                    animateCollapseBox(box, nowOpen, prev.h, 'tool:' + tid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor, isSendAutoCollapse: isSendScrollBottom && !nowOpen && !(hasRecent && !!recent.isManual) });
+                                    animateCollapseBox(box, nowOpen, fromCollapseH, 'tool:' + tid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor, isSendAutoCollapse: isSendScrollBottom && !nowOpen && !(hasRecent && !!recent.isManual) });
                                 } else if (box && activeCollapseSprings.has('tool:' + tid)) {
                                     const ex = activeCollapseSprings.get('tool:' + tid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'tool:' + tid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'tool:' + tid, !!ex.isManual, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -10566,7 +10687,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 } else if (activeCollapseSprings.has('prompt:' + pk)) {
                                     const ex = activeCollapseSprings.get('prompt:' + pk);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(pb, nowOpen, ex.curH, 'prompt:' + pk, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
+                                        animateCollapseBox(pb, nowOpen, ex.curH, 'prompt:' + pk, !!ex.isManual, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -10649,7 +10770,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                     const ex = activeCollapseSprings.get('pact:' + pid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
                                         foldedExistingPanelThisPatch = true;
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'pact:' + pid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'pact:' + pid, !!ex.isManual, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -10667,7 +10788,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 } else if (box && activeCollapseSprings.has('pthink:' + pid)) {
                                     const ex = activeCollapseSprings.get('pthink:' + pid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'pthink:' + pid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'pthink:' + pid, !!ex.isManual, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -10680,14 +10801,15 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 const nowOpen = pt.classList.contains('open');
                                 const hasRecent = !!(recent && nowPerf < recent.until && recent.open === nowOpen);
                                 if (box && prev && (prev.wasOpen !== nowOpen || hasRecent)) {
+                                    const fromCollapseH = !nowOpen ? handoffGrowToCollapse(prevPanelToolSprings, 'grow-ptool:', pid, prev.h, hdr, 32) : prev.h;
                                     const keepAnchor = (prev.wasOpen === nowOpen) && activeCollapseSprings.has('ptool:' + pid);
-                                    animateCollapseBox(box, nowOpen, prev.h, 'ptool:' + pid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor, isSendAutoCollapse: isSendScrollBottom && !nowOpen && !(hasRecent && !!recent.isManual) });
+                                    animateCollapseBox(box, nowOpen, fromCollapseH, 'ptool:' + pid, hasRecent && !!recent.isManual, false, { headerEl: hdr, beforeHeaderTop: prev.hdrTop, preserveExistingAnchor: keepAnchor, isSendAutoCollapse: isSendScrollBottom && !nowOpen && !(hasRecent && !!recent.isManual) });
                                 } else if (box && !prev && nowOpen && hadRowBefore && prevPanelToolIDs.has(pid) && !prevRowGrow && !prevPanelToolSprings.has(pid) && canAnimateLiveMotion) {
                                     animateCollapseBox(box, true, 0, 'ptool:' + pid, false);
                                 } else if (box && activeCollapseSprings.has('ptool:' + pid)) {
                                     const ex = activeCollapseSprings.get('ptool:' + pid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'ptool:' + pid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'ptool:' + pid, !!ex.isManual, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -10705,7 +10827,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 } else if (box && activeCollapseSprings.has('pout:' + pid)) {
                                     const ex = activeCollapseSprings.get('pout:' + pid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'pout:' + pid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'pout:' + pid, !!ex.isManual, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -10724,7 +10846,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 } else if (box && activeCollapseSprings.has('files:' + tid)) {
                                     const ex = activeCollapseSprings.get('files:' + tid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'files:' + tid, ex.omega > 12, ex.keepOpacity, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'files:' + tid, !!ex.isManual, ex.keepOpacity, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -10747,7 +10869,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                                 } else if (box && activeCollapseSprings.has('req:' + rid)) {
                                     const ex = activeCollapseSprings.get('req:' + rid);
                                     if (ex && !ex.isGrow && ex.open === nowOpen) {
-                                        animateCollapseBox(box, nowOpen, ex.curH, 'req:' + rid, ex.omega > 12, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
+                                        animateCollapseBox(box, nowOpen, ex.curH, 'req:' + rid, !!ex.isManual, false, { headerEl: hdr, beforeHeaderTop: prev ? prev.hdrTop : undefined, preserveExistingAnchor: true });
                                     }
                                 }
                             });
@@ -10991,23 +11113,17 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         }
                     }
 
-                    const postNatOverflowAfterCollapse = (naturalDocumentHeight() - remainingActiveCollapseShrink()) - ((window.scrollY || 0) + prePatchViewH);
-                    if (activeCollapseAnchor && !activeCollapseAnchor.isManual && !userDetached && postNatOverflowAfterCollapse > 1.5 && remainingActiveCollapseShrink() <= 0.5) {
-                        activeCollapseAnchor = null;
-                        setCollapseFloorHeight(0);
-                    }
+                    deferCollapseAnchorApply = false;
+                    releaseCollapseAnchorIfLiveGrowth(prePatchViewH);
 
                     if (activeCollapseAnchor && !isPostScrollBottom) {
                         const existingSpring = activeCollapseAnchor.springKey
                             ? activeCollapseSprings.get(activeCollapseAnchor.springKey)
                             : null;
                         if (existingSpring && !existingSpring.isGrow) {
-                            const origFrom = (typeof existingSpring.origFromH === 'number') ? existingSpring.origFromH : existingSpring.fromH;
-                            const span = origFrom - existingSpring.targetH;
-                            const curP = span > 0.5 ? Math.max(0, Math.min(1, (origFrom - existingSpring.curH) / span)) : 0;
-                            applyCollapseAnchorProgress(curP);
+                            syncActiveCollapseAnchor(existingSpring, false);
                         } else {
-                            applyCollapseAnchorProgress(1);
+                            syncActiveCollapseAnchor(null, true);
                             activeCollapseAnchor = null;
                         }
                     } else if (shouldAnchorScroll && anchorEl && anchorEl.isConnected) {
@@ -11035,7 +11151,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         programmaticScrollUntil = Math.max(programmaticScrollUntil, Date.now() + 180);
                         window.scrollTo({ top: restoredY, behavior: 'auto' });
                     }
-                    syncRunningBarLayout(prevBarInfo, wasNearBottom && !activeCollapseAnchor && collapseFloorH <= 0.25, !!(patch.threadChanged || isFullResync || patch.initialPlacement || patch.postPatchScroll));
+                    syncRunningBarLayout(prevBarInfo, wasNearBottom, !!(patch.threadChanged || isFullResync || patch.initialPlacement || patch.postPatchScroll));
 
                     let deferredUserEntryReveal = false;
                     const pendingEntryIDs = (patch.animateUserEntryIDs && patch.animateUserEntryIDs.length && !reducedMotion)
@@ -11047,6 +11163,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         stopBottomChase();
                         if (patch.postPatchScroll.mode === 'top') {
                             userDetached = true;
+                            clearCollapseAnchorForUserScroll();
                             const anim = !!patch.postPatchScroll.animated;
                             programmaticScrollUntil = Date.now() + (anim ? 1200 : 120);
                             if (window.__difSmoothScrollTo) {
@@ -11115,6 +11232,7 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         const placementGen = ++initialPlacementGen;
                         if (patch.initialPlacement.mode === 'topOffset') {
                             userDetached = true;
+                            clearCollapseAnchorForUserScroll();
                             programmaticScrollUntil = Date.now() + 250;
                             window.scrollTo({ top: patch.initialPlacement.offsetY || 0, behavior: 'auto' });
                         } else {
@@ -11204,6 +11322,8 @@ final class AlmaWebTimelineController: NSObject, WKNavigationDelegate, WKScriptM
                         const msg = err && err.stack ? String(err.stack) : String(err);
                         post({ type: 'timelineError', stage: 'applyPatch', message: msg });
                         return { ok: false, error: msg };
+                    } finally {
+                        deferCollapseAnchorApply = false;
                     }
                 },
                 resetEarlierBannerLoading: resetEarlierBannerLoadingImpl,

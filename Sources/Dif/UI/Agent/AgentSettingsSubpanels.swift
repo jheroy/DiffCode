@@ -853,8 +853,8 @@ struct AgentSettingsPanel: View {
                             "隐藏输入参数，执行命令和写文件均默认显示为单行状态（可手动点开），同时思考内容保持默认展开。"
                         ),
                         .collapsed: L(
-                            "Show active tool inputs while keeping command outputs and file reads collapsed by default.",
-                            "执行中展示工具输入，命令输出与文件读取结果默认折叠。"
+                            "Keep file reads and writes collapsed as a status row even while running; expand command and other tool inputs while running, then collapse when finished.",
+                            "文件读写在执行中也保持单行折叠（可手动点开），仅命令执行与其他工具在执行中展开输入、完成后自动折叠。"
                         ),
                         .expanded: L(
                             "Expand command outputs and file reads by default.",

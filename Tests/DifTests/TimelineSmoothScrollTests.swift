@@ -4334,4 +4334,291 @@ final class TimelineSmoothScrollTests: XCTestCase {
             )
         )
     }
+
+    @MainActor
+    func testWebTimelineCommandCollapsePreventsJitterAndRunningBarCrossover() {
+        let html = AlmaWebTimelineController.shellHTML(initialTheme: "")
+        // Pre-extend integer collapse floor before shrinking DOM box heights so WebKit never clamps scrollY mid-frame
+        XCTAssertTrue(html.contains("const clamped = nextH > 0.25 ? Math.ceil(nextH) : 0;"))
+        XCTAssertTrue(html.contains("if (activeCollapseAnchor && prevScrollY > 0.5 && plannedShrink > 0.1)"))
+        XCTAssertTrue(html.contains("function clearCollapseAnchorForUserScroll()"))
+        XCTAssertTrue(html.contains("function detachFromBottomForUser(notifyMetrics)"))
+        XCTAssertTrue(html.contains("if (activeCollapseAnchor && (anchorSpringFinished || !activeCollapseSprings.has(activeCollapseAnchor.springKey)))"))
+        // Match tool auto-collapse spring speed to grow speed with unified natural-height maxScroll, and preserve continuous opacity/lastAt/isManual across patches
+        XCTAssertTrue(html.contains("function remainingActiveGrowExpansion()"))
+        XCTAssertTrue(html.contains("const maxScrollForGrow = Math.max(0, prevNatDocH - viewH);"))
+        XCTAssertTrue(html.contains("const sameDirExisting = !!(existing && !existing.isGrow && existing.open === shouldOpen);"))
+        XCTAssertTrue(html.contains("const effectiveManual = !!(isManual || (sameDirExisting && existing.isManual));"))
+        XCTAssertTrue(html.contains("const isToolAuto = (typeof key === 'string') && (key.indexOf('ptool:') === 0 || key.indexOf('tool:') === 0 || key.indexOf('pout:') === 0);"))
+        XCTAssertTrue(html.contains("isManual: effectiveManual,"))
+        XCTAssertTrue(html.contains("let deferCollapseAnchorApply = false;"))
+        XCTAssertTrue(html.contains("deferCollapseAnchorApply = true;"))
+        XCTAssertFalse(html.contains("deferAnchorApply:"))
+        XCTAssertFalse(html.contains("ex.omega > 12"))
+        // preserveExistingAnchor must never resurrect a released anchor or interrupt active bottom chase
+        XCTAssertTrue(html.contains("if (preserveExistingAnchor) {\n            if (activeCollapseAnchor"))
+        // Release non-manual collapse anchor cleanly via unified helper without upward scrollY truncation
+        XCTAssertTrue(html.contains("function releaseCollapseAnchorIfLiveGrowth(viewH)"))
+        XCTAssertTrue(html.contains("curOverflowNow >= -0.5 || (remGrowNow > 0.5 && curScrollNow <= 0.5)"))
+        // Unified effective chase target and running bar pin condition (accounting for remaining collapse shrink)
+        XCTAssertTrue(html.contains("function effectiveBottomChaseTarget(viewH, minY)"))
+        XCTAssertTrue(html.contains("function shouldPinRunningBar(rowRect, effectiveBottomY, maxScroll)"))
+        XCTAssertTrue(html.contains("const nearBottomAfterCollapse = ((docH - remainingActiveCollapseShrink()) - (curScrollY + viewH)) <= 48;"))
+        XCTAssertTrue(html.contains("syncRunningBarLayout(prevBarInfo, wasNearBottom,"))
+        // Off-screen auto-collapse anchors bottom edge using activeCollapseAnchor.fromH/targetH consistently across handoffs; multi-tool sync & true content height measurement
+        XCTAssertTrue(html.contains("const anchorBottomEdge = !isManual && headerAboveViewport && !viewportWouldBeBlank;"))
+        XCTAssertTrue(html.contains("function syncActiveCollapseAnchor(anchorSt, isFinished)"))
+        XCTAssertTrue(html.contains("const baseFrom = activeCollapseAnchor.fromH;"))
+        XCTAssertTrue(html.contains("const startVel = sameDirExisting ? existing.vel : 0;"))
+        XCTAssertFalse(html.contains("wasNearBottomBeforeSnap"))
+        XCTAssertTrue(html.contains("if (st.box.scrollHeight <= st.box.clientHeight + 1 && st.box.firstElementChild)"))
+        XCTAssertTrue(html.contains("(st.isGrow && st.curH > st.targetH)"))
+        XCTAssertTrue(html.contains("const consumedFloorToZero = wasAtDocBottom && prevFloorAtStart > 0.25 && collapseFloorH <= 0.25;"))
+        XCTAssertTrue(html.contains("const syncMaxStep = Math.max(40, Math.max(0, natDelta) + 4);"))
+        XCTAssertTrue(html.contains("function handoffGrowToCollapse("))
+        XCTAssertTrue(html.contains("if (box.classList && box.classList.contains('tl-p-tool-collapse'))"))
+        // Detached user reading earlier turns must never be hijacked or blocked from scrolling by off-screen tool collapses
+        XCTAssertTrue(html.contains("if (!isManual && (userDetached || (viewH > 0 && startTop >= viewH - 0.5)))"))
+        XCTAssertTrue(html.contains("if (window.__difIsProgrammaticScrolling || (!activeCollapseAnchor.isManual && userDetached))"))
+        XCTAssertTrue(html.contains("|| (patch.removals && patch.removals.length > 0)"))
+    }
+
+    @MainActor
+    func testPanelSingleCompletedCommandCollapsesImmediatelyInCollapsedMode() {
+        let turnID = UUID()
+        let itemID = UUID()
+        let panelID = "active-tool-panel-\(itemID.uuidString)"
+        let runningEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: itemID,
+            callID: "cmd-single-1",
+            title: "核对道具变更通知协议号与记录上限常量",
+            kind: "execute",
+            input: "rg -n \"MSG_GS_C_NOTIFY_ITEMS_CHANGE\" message/MsgType.lua || true",
+            output: nil,
+            status: .inputAvailable,
+            segmentKey: nil,
+            durationMs: nil,
+            createdAt: Date()
+        )
+        let doneEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: itemID,
+            callID: "cmd-single-1",
+            title: "核对道具变更通知协议号与记录上限常量",
+            kind: "execute",
+            input: "rg -n \"MSG_GS_C_NOTIFY_ITEMS_CHANGE\" message/MsgType.lua || true",
+            output: "line 1\nline 2",
+            status: .outputAvailable,
+            segmentKey: nil,
+            durationMs: 120,
+            createdAt: Date()
+        )
+        let runningRow = AlmaWebTimelineRow(
+            rowKey: "pb-\(panelID)",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 1,
+            kind: .panelBlock(
+                turnID: turnID,
+                block: .activeToolPanel(id: panelID, entries: [runningEntry]),
+                isTurnActive: true,
+                thinkingDurationSeconds: nil,
+                keepExpandedIDs: [itemID],
+                followedItemIDs: [],
+                subagentActivities: [:],
+                isHighlighted: false
+            )
+        )
+        let doneRow = AlmaWebTimelineRow(
+            rowKey: "pb-\(panelID)",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 2,
+            kind: .panelBlock(
+                turnID: turnID,
+                block: .activeToolPanel(id: panelID, entries: [doneEntry]),
+                isTurnActive: true,
+                thinkingDurationSeconds: nil,
+                keepExpandedIDs: [itemID],
+                followedItemIDs: [itemID],
+                subagentActivities: [:],
+                isHighlighted: false
+            )
+        )
+
+        let runningHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            runningRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: .default,
+            rowStateStore: nil,
+            expandedChangedFilesAll: false
+        )
+        let doneHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            doneRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: .default,
+            rowStateStore: nil,
+            expandedChangedFilesAll: false
+        )
+        let toolDOMID = "ptool-\(panelID)-\(doneEntry.id)"
+        XCTAssertTrue(runningHTML.contains("<div class=\"tl-p-tool-item running open\" data-panel-tool-id=\"\(toolDOMID)\">"))
+        XCTAssertTrue(doneHTML.contains("<div class=\"tl-p-tool-item\" data-panel-tool-id=\"\(toolDOMID)\">"))
+        XCTAssertFalse(doneHTML.contains("<div class=\"tl-p-tool-item open\" data-panel-tool-id=\"\(toolDOMID)\">"))
+
+        // Manual user expansion must still override default collapsed state.
+        let store = AlmaTimelineRowStateStore()
+        store.panelToolExpandedByID[toolDOMID] = true
+        let manuallyOpenedHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            doneRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: .default,
+            rowStateStore: store,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(manuallyOpenedHTML.contains("<div class=\"tl-p-tool-item open\" data-panel-tool-id=\"\(toolDOMID)\">"))
+    }
+
+    @MainActor
+    func testCollapsedModeKeepsFileReadWriteCollapsedWhileRunningAndExpandsOtherTools() {
+        let turnID = UUID()
+        let readItemID = UUID()
+        let writeItemID = UUID()
+        let editItemID = UUID()
+        let searchItemID = UUID()
+        let panelID = "active-tool-panel-mix"
+
+        let runningRead = AlmaTimelineSegment.ToolCallEntry(
+            itemID: readItemID,
+            callID: "read-1",
+            title: "read_file",
+            kind: "read",
+            input: #"{"Path":"Sources/App.swift"}"#,
+            output: nil,
+            status: .inputAvailable
+        )
+        let runningWrite = AlmaTimelineSegment.ToolCallEntry(
+            itemID: writeItemID,
+            callID: "write-1",
+            title: "write_file",
+            kind: "write",
+            input: #"{"Path":"Sources/New.swift","Content":"let a = 1"}"#,
+            output: nil,
+            status: .inputAvailable
+        )
+        let runningEdit = AlmaTimelineSegment.ToolCallEntry(
+            itemID: editItemID,
+            callID: "edit-1",
+            title: "edit_file",
+            kind: "edit",
+            input: #"{"Path":"Sources/App.swift","Target":"old","Replacement":"new"}"#,
+            output: nil,
+            status: .inputAvailable
+        )
+        let runningSearch = AlmaTimelineSegment.ToolCallEntry(
+            itemID: searchItemID,
+            callID: "search-1",
+            title: "grep_search",
+            kind: "search",
+            input: #"{"query":"AgentToolDisclosureMode"}"#,
+            output: nil,
+            status: .inputAvailable
+        )
+        let doneSearch = AlmaTimelineSegment.ToolCallEntry(
+            itemID: searchItemID,
+            callID: "search-1",
+            title: "grep_search",
+            kind: "search",
+            input: #"{"query":"AgentToolDisclosureMode"}"#,
+            output: "Settings.swift:477",
+            status: .outputAvailable
+        )
+
+        let runningRow = AlmaWebTimelineRow(
+            rowKey: "pb-\(panelID)",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 1,
+            kind: .panelBlock(
+                turnID: turnID,
+                block: .activeToolPanel(id: panelID, entries: [runningRead, runningWrite, runningEdit, runningSearch]),
+                isTurnActive: true,
+                thinkingDurationSeconds: nil,
+                keepExpandedIDs: [readItemID, writeItemID, editItemID, searchItemID],
+                followedItemIDs: [],
+                subagentActivities: [:],
+                isHighlighted: false
+            )
+        )
+        let doneSearchRow = AlmaWebTimelineRow(
+            rowKey: "pb-\(panelID)-done",
+            turnID: turnID,
+            scrollUUID: nil,
+            topSpacing: 10,
+            contentSignature: 2,
+            kind: .panelBlock(
+                turnID: turnID,
+                block: .activeToolPanel(id: panelID, entries: [doneSearch]),
+                isTurnActive: true,
+                thinkingDurationSeconds: nil,
+                keepExpandedIDs: [searchItemID],
+                followedItemIDs: [],
+                subagentActivities: [:],
+                isHighlighted: false
+            )
+        )
+
+        let runningHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            runningRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: .default,
+            rowStateStore: nil,
+            expandedChangedFilesAll: false
+        )
+        let doneSearchHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            doneSearchRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: .default,
+            rowStateStore: nil,
+            expandedChangedFilesAll: false
+        )
+
+        XCTAssertTrue(runningHTML.contains("<div class=\"tl-p-tool-item running\" data-panel-tool-id=\"ptool-\(panelID)-\(runningRead.id)\">"))
+        XCTAssertTrue(runningHTML.contains("<div class=\"tl-p-tool-item running\" data-panel-tool-id=\"ptool-\(panelID)-\(runningWrite.id)\">"))
+        XCTAssertTrue(runningHTML.contains("<div class=\"tl-p-tool-item running\" data-panel-tool-id=\"ptool-\(panelID)-\(runningEdit.id)\">"))
+        XCTAssertTrue(runningHTML.contains("<div class=\"tl-p-tool-item running open\" data-panel-tool-id=\"ptool-\(panelID)-\(runningSearch.id)\">"))
+        XCTAssertTrue(doneSearchHTML.contains("<div class=\"tl-p-tool-item\" data-panel-tool-id=\"ptool-\(panelID)-\(doneSearch.id)\">"))
+
+        // Manual expansion of a running write tool must still work.
+        let store = AlmaTimelineRowStateStore()
+        let writeDOMID = "ptool-\(panelID)-\(runningWrite.id)"
+        store.panelToolExpandedByID[writeDOMID] = true
+        let manuallyOpenedWriteHTML = AlmaWebTimelineHTMLBuilder.renderRowHTML(
+            runningRow,
+            repoRootPath: nil,
+            toolDisclosureMode: .collapsed,
+            displayStyle: .panels,
+            contentWidth: 720,
+            mermaidTextStyle: .default,
+            rowStateStore: store,
+            expandedChangedFilesAll: false
+        )
+        XCTAssertTrue(manuallyOpenedWriteHTML.contains("<div class=\"tl-p-tool-item running open\" data-panel-tool-id=\"\(writeDOMID)\">"))
+    }
 }

@@ -368,6 +368,26 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
             formattedCommand.isReadFileTool
         }
 
+        var isFileWriteTool: Bool {
+            if isCommandTool { return false }
+            if SessionFileAttribution.isEditTool(kind: displayKind, title: displayTitle)
+                || SessionFileAttribution.isEditTool(kind: kind, title: title) {
+                return true
+            }
+            if let input, !input.isEmpty,
+               SessionFileAttribution.looksLikeEditInput(.string(input)) {
+                return true
+            }
+            return false
+        }
+
+        /// True for file read/write/edit tools whose parameters remain collapsed even while running in `.collapsed` disclosure mode.
+        var isFileReadWriteTool: Bool {
+            if isReadFileTool || isFileWriteTool { return true }
+            let normalizedKind = displayKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            return normalizedKind == "read" || normalizedKind == "view"
+        }
+
         var hasCollapsibleOutput: Bool {
             formattedCommand.hasCollapsibleOutput
         }
@@ -400,7 +420,7 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
             case .minimal:
                 return false
             case .collapsed:
-                if isReadFileTool { return false }
+                if isFileReadWriteTool { return false }
                 if isRunning { return true }
                 return false
             case .expanded:

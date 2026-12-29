@@ -477,7 +477,7 @@ final class Settings {
     enum AgentToolDisclosureMode: String, CaseIterable, Codable, Sendable {
         /// Hides tool inputs/outputs behind a single status row by default (manually expandable), while keeping thinking blocks expanded.
         case minimal
-        /// Shows active tool inputs while collapsing command outputs and file reads by default.
+        /// Keeps file reads and writes collapsed as a status row even while running; expands command and other tool inputs while running, then collapses when finished.
         case collapsed
         /// Expands command outputs and file reads by default.
         case expanded

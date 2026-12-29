@@ -16552,7 +16552,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     h.combine(100)
                     h.combine(id)
                     h.combine(entries)
-                    for e in entries { h.combine(keepExpandedIDs.contains(e.itemID)) }
                 case .segment(let seg):
                     h.combine(200)
                     h.combine(seg.id)

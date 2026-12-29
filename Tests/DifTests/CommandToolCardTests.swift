@@ -265,8 +265,23 @@ final class CommandToolCardTests: XCTestCase {
             output: nil,
             status: .inputAvailable
         )
+        XCTAssertTrue(runningWrite.isFileReadWriteTool)
         XCTAssertFalse(runningWrite.initialDetailExpanded(disclosureMode: .minimal))
-        XCTAssertTrue(runningWrite.initialDetailExpanded(disclosureMode: .collapsed))
+        XCTAssertFalse(runningWrite.initialDetailExpanded(disclosureMode: .collapsed))
+        XCTAssertTrue(runningWrite.initialDetailExpanded(disclosureMode: .expanded))
+
+        let runningSearch = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "search-running",
+            title: "grep_search",
+            kind: "search",
+            input: #"{"query":"AgentToolDisclosureMode"}"#,
+            output: nil,
+            status: .inputAvailable
+        )
+        XCTAssertFalse(runningSearch.isFileReadWriteTool)
+        XCTAssertFalse(runningSearch.initialDetailExpanded(disclosureMode: .minimal))
+        XCTAssertTrue(runningSearch.initialDetailExpanded(disclosureMode: .collapsed))
 
         let nonCollapsibleEdit = AlmaTimelineSegment.ToolCallEntry(
             itemID: UUID(),
