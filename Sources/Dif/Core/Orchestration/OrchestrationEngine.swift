@@ -1077,6 +1077,44 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             broadcast(.threadUpdated(updated))
             return updated
 
+        case .stowThread(let threadID, let stowed):
+            guard let updated = try await threadStore.setStowed(id: threadID, stowed: stowed) else {
+                throw OrchestrationError.threadNotFound(threadID)
+            }
+            broadcast(.threadUpdated(updated))
+            return updated
+
+        case .muteThread(let threadID, let muted):
+            guard let updated = try await threadStore.setMuted(id: threadID, muted: muted) else {
+                throw OrchestrationError.threadNotFound(threadID)
+            }
+            broadcast(.threadUpdated(updated))
+            return updated
+
+        case .setThreadDailyResetKeepFirstTurn(let threadID, let enabled):
+            let todayKey = ThreadDailyResetPolicy.localDateKey(for: Date())
+            guard let updated = try await threadStore.setDailyResetKeepFirstTurn(
+                id: threadID,
+                enabled: enabled,
+                baselineDateKey: enabled ? todayKey : nil
+            ) else {
+                throw OrchestrationError.threadNotFound(threadID)
+            }
+            broadcast(.threadUpdated(updated))
+            return updated
+
+        case .resetThreadToFirstTurn(let threadID, let recordDailyResetDateKey):
+            return try await withThreadGate(threadID) {
+                guard let existing = await threadStore.thread(id: threadID) else {
+                    throw OrchestrationError.threadNotFound(threadID)
+                }
+                return try await resetThreadToFirstTurnUnlocked(
+                    threadID: threadID,
+                    existing: existing,
+                    recordDailyResetDateKey: recordDailyResetDateKey
+                )
+            }
+
         case .renameThread(let threadID, let title, let isManual):
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> Bool in
@@ -2084,7 +2122,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.turns[turnIdx] = turn
                 record.isRunning = false
                 record.latestTurnStatus = status
-                record.hasUnread = (status == .completed || status.isFailed)
+                record.hasUnread = status.isFailed || (status == .completed && !record.isMuted)
                 if status.isFailed {
                     record.settledOverride = .active
                     record.unsettledAt = now
@@ -4900,10 +4938,77 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         broadcast(.threadUpdated(mutation.record))
     }
 
+    /// Executes a scheduled daily midnight reset for `threadID` when due and idle,
+    /// keeping only the first turn without interrupting active runs, pending prompts, or queued follow-ups.
+    @discardableResult
+    func performScheduledDailyResetIfDue(
+        threadID: UUID,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) async -> AgentThreadRecord? {
+        await withThreadGate(threadID) {
+            guard let existing = await threadStore.thread(id: threadID) else {
+                return nil
+            }
+            let isBusy = activeRuns[threadID] != nil
+                || activeExternalRuns[threadID] != nil
+                || existing.isRunning
+                || existing.latestTurnStatus == .waitingApproval
+                || existing.pendingInputKind != nil
+                || !existing.queuedMessages.isEmpty
+            let decision = ThreadDailyResetPolicy.evaluate(
+                enabled: existing.dailyResetKeepFirstTurnEnabled,
+                lastResetDateKey: existing.lastDailyResetDateKey,
+                isArchived: existing.isArchived,
+                isSettled: existing.isSettled,
+                isBusy: isBusy,
+                turnCount: existing.turns.count,
+                now: now,
+                timeZone: timeZone
+            )
+            switch decision {
+            case .notDue, .deferredWhileBusy:
+                return nil
+            case .markAlreadyClean(let todayKey), .resetToFirstTurn(let todayKey):
+                return try? await resetThreadToFirstTurnUnlocked(
+                    threadID: threadID,
+                    existing: existing,
+                    recordDailyResetDateKey: todayKey
+                )
+            }
+        }
+    }
+
+    private func resetThreadToFirstTurnUnlocked(
+        threadID: UUID,
+        existing: AgentThreadRecord,
+        recordDailyResetDateKey: String?
+    ) async throws -> AgentThreadRecord {
+        if existing.turns.count <= 1 {
+            if let dateKey = recordDailyResetDateKey,
+               let updated = try await threadStore.recordDailyResetDateKey(id: threadID, dateKey: dateKey) {
+                broadcast(.threadUpdated(updated))
+                return updated
+            }
+            return existing
+        }
+        return try await handleRewindThreadUnlocked(
+            threadID: threadID,
+            upToTurnID: existing.turns[1].id,
+            updatingDailyResetDateKey: recordDailyResetDateKey,
+            clearUnread: true
+        )
+    }
+
     private func handleRewindThreadUnlocked(
         threadID: UUID,
-        upToTurnID: UUID
+        upToTurnID: UUID,
+        updatingDailyResetDateKey: String? = nil,
+        clearUnread: Bool = false
     ) async throws -> AgentThreadRecord {
+        if activeExternalRuns[threadID] != nil {
+            throw OrchestrationError.threadBusy(threadID)
+        }
         if activeRuns[threadID] != nil {
             _ = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
         }
@@ -4950,9 +5055,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             )
             record.turns = keptTurns
             Self.pruneLastReviewedTurnID(in: &record)
+            Self.pruneOrphanedQuestionDrafts(in: &record)
             record.latestTurnStatus = record.turns.last?.status
             record.isRunning = false
             record.queuedMessages.removeAll()
+            if clearUnread {
+                record.hasUnread = false
+            }
+            if let updatingDailyResetDateKey {
+                record.lastDailyResetDateKey = updatingDailyResetDateKey
+            }
             Self.applyRollbackOutcome(resolvedNativeOutcome, to: &record, fallbackReason: "rewind")
             record.updatedAt = Date()
             return (removedTurnIDs, orphanedSubagentThreadIDs)
@@ -4979,6 +5091,19 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         if !record.turns.contains(where: { $0.id == reviewedID }) {
             record.lastReviewedTurnID = record.turns.last?.id
         }
+    }
+
+    private static func pruneOrphanedQuestionDrafts(in record: inout AgentThreadRecord) {
+        guard !record.questionDraftsByRequestID.isEmpty else { return }
+        var keptRequestIDs = Set<String>()
+        for turn in record.turns {
+            for item in turn.items {
+                if case let .runtimeRequest(reqID, _, _, _, _) = item.kind {
+                    keptRequestIDs.insert(reqID)
+                }
+            }
+        }
+        record.questionDraftsByRequestID = record.questionDraftsByRequestID.filter { keptRequestIDs.contains($0.key) }
     }
 
     private static func collectOrphanedSubagentThreadIDs(
@@ -6605,7 +6730,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             record.turns[turnIdx] = turn
             record.isRunning = false
             record.latestTurnStatus = resolvedStatus
-            record.hasUnread = true
+            if !record.isMuted || resolvedStatus.isFailed {
+                record.hasUnread = true
+            }
             record.questionDraftsByRequestID.removeAll()
             if let boardState = record.swarmBoardState, boardState.needsFinalization {
                 record.swarmBoardState = boardState.finalizedForEndedSession()
@@ -6683,13 +6810,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         if !turn.isFromGuestShare {
             switch resolvedStatus {
             case .completed:
-                let summary = turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
-                await notifyDirect(
-                    thread: record,
-                    turnID: turnID,
-                    kind: .completed,
-                    message: summary.isEmpty ? "Turn completed" : String(summary.prefix(240))
-                )
+                if !record.isMuted {
+                    let summary = turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+                    await notifyDirect(
+                        thread: record,
+                        turnID: turnID,
+                        kind: .completed,
+                        message: summary.isEmpty ? "Turn completed" : String(summary.prefix(240))
+                    )
+                }
             case .failed(let errorMessage):
                 await notifyDirect(
                     thread: record,

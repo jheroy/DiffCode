@@ -170,6 +170,8 @@ final class AgentServicesCoordinator {
     var orphanAttachmentCleanupTask: Task<Void, Never>?
     var isRunningMaintenanceCleanup = false
     var wakeObserverTask: Task<Void, Never>?
+    var dayChangedObserverTask: Task<Void, Never>?
+    var inFlightDailyResetThreadIDs: Set<UUID> = []
     var activeScheduledTaskThreadIDs: [UUID: UUID] = [:]
     var lastQuotaRefreshAt: Date = .distantPast
     var lastAgentTurnActivityAt: Date = Date()
@@ -295,6 +297,7 @@ extension AppStore {
             await self.reloadAgentBootstrapState(coordinator: coordinator)
             self.startQuotaIdleMonitor(coordinator: coordinator)
             self.startRelayWakeObserver(coordinator: coordinator)
+            self.startDayChangedObserver(coordinator: coordinator)
             self.scheduleIdleOrphanAttachmentCleanup(coordinator: coordinator)
 
             let shareSnapshot = await coordinator.sessionShareService.currentWorkspaceSnapshot()
@@ -327,6 +330,9 @@ extension AppStore {
             coordinator.orphanAttachmentCleanupTask = nil
             coordinator.wakeObserverTask?.cancel()
             coordinator.wakeObserverTask = nil
+            coordinator.dayChangedObserverTask?.cancel()
+            coordinator.dayChangedObserverTask = nil
+            coordinator.inFlightDailyResetThreadIDs.removeAll()
             coordinator.activeScheduledTaskThreadIDs.removeAll()
             coordinator.workspaceSlashSyncTask?.cancel()
             coordinator.workspaceSlashSyncTask = nil
@@ -2856,8 +2862,28 @@ extension AppStore {
                 }
             }
             let finishedThread = self.agentWorkspace.threads.first(where: { $0.id == threadID })
-            if finishedThread?.origin != .subagent,
-               (turn.status == .cancelled || finishedThread?.isSettled == true || finishedThread?.isArchived == true) {
+            if finishedThread?.dailyResetKeepFirstTurnEnabled == true,
+               finishedThread?.isArchived != true {
+                Task { @MainActor [weak self, weak coordinator] in
+                    guard let self, let coordinator else { return }
+                    await self.runDailyThreadResetIfNeeded(forThreadID: threadID, coordinator: coordinator)
+                }
+            }
+            let shouldClearRelayActivityOnFinish: Bool = {
+                if turn.status == .cancelled || finishedThread?.isSettled == true || finishedThread?.isArchived == true {
+                    return true
+                }
+                if turn.status == .completed {
+                    if finishedThread?.isMuted == true {
+                        return true
+                    }
+                    if finishedThread?.origin.isContextArtifactOrigin == true {
+                        return true
+                    }
+                }
+                return false
+            }()
+            if finishedThread?.origin != .subagent, shouldClearRelayActivityOnFinish {
                 let projTitle = self.projectTitle(forThreadID: threadID)
                 let threadTitle = finishedThread?.title ?? "Thread"
                 Task {
@@ -3703,6 +3729,10 @@ extension AppStore {
         isAppActiveOverride: Bool? = nil,
         windowVisibleOverride: Bool? = nil
     ) {
+        if eventKind == .completed,
+           agentWorkspace.threads.first(where: { $0.id == threadID })?.isMuted == true {
+            return
+        }
         let decision = resolveNotificationRoutingDecision(
             eventKey: eventKey,
             eventKind: eventKind,
@@ -3755,6 +3785,17 @@ extension AppStore {
         rawHeartbeatCheckText: String? = nil,
         coordinator: AgentServicesCoordinator
     ) async {
+        if payload.kind == .completed,
+           resolvedThread?.isMuted == true {
+            let projTitle = projectTitle(forThread: resolvedThread)
+            await coordinator.relayService.scheduleAgentActivity(
+                threadID: payload.threadID,
+                projectTitle: projTitle,
+                threadTitle: payload.threadTitle,
+                phase: nil
+            )
+            return
+        }
         if checkHeartbeat,
            payload.kind == .completed,
            let taskID = resolvedThread?.scheduledTaskID,
@@ -3958,7 +3999,7 @@ extension AppStore {
                 observedDirectNotify: true
             )
         }
-        if let thread, thread.origin != .subagent {
+        if let thread, thread.origin != .subagent, !thread.isMuted {
             let projTitle = projectTitle(forThread: thread)
             let modelTitle = thread.modelSelection.modelID ?? thread.modelSelection.provider.displayName
             Task {
@@ -4372,6 +4413,17 @@ extension AppStore {
             if resolvedThread.origin == .sideChat && resolvedThread.turns.isEmpty && resolvedThread.queuedMessages.isEmpty {
                 return
             }
+        }
+        if payload.kind == .completed,
+           resolvedThread?.isMuted == true {
+            let projTitle = projectTitle(forThread: resolvedThread)
+            await coordinator.relayService.scheduleAgentActivity(
+                threadID: payload.threadID,
+                projectTitle: projTitle,
+                threadTitle: payload.threadTitle,
+                phase: nil
+            )
+            return
         }
         if payload.kind == .completed,
            let taskID = resolvedThread?.scheduledTaskID,
@@ -5007,6 +5059,37 @@ extension AppStore {
             Task { [weak coordinator] in
                 _ = try? await coordinator?.orchestration.execute(.pinThread(threadID: threadID, pinned: pinned))
             }
+        }
+
+        agentWorkspace.onStowThread = { [weak coordinator] threadID, stowed in
+            Task { [weak coordinator] in
+                _ = try? await coordinator?.orchestration.execute(.stowThread(threadID: threadID, stowed: stowed))
+            }
+        }
+
+        agentWorkspace.onMuteThread = { [weak coordinator] threadID, muted in
+            Task { [weak coordinator] in
+                _ = try? await coordinator?.orchestration.execute(.muteThread(threadID: threadID, muted: muted))
+            }
+        }
+
+        agentWorkspace.onSetThreadDailyResetKeepFirstTurn = { [weak self, weak coordinator] threadID, enabled in
+            Task { [weak self, weak coordinator] in
+                guard let updated = try? await coordinator?.orchestration.execute(
+                    .setThreadDailyResetKeepFirstTurn(threadID: threadID, enabled: enabled)
+                ) else { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    let message = updated.dailyResetKeepFirstTurnEnabled
+                        ? L("Daily 00:00 reset enabled (keeps first turn)", "已开启每日 00:00 重置（仅保留首轮）")
+                        : L("Daily 00:00 reset disabled", "已关闭每日 00:00 重置")
+                    self.showToast(message)
+                }
+            }
+        }
+
+        agentWorkspace.onResetThreadToFirstTurn = { [weak self, weak coordinator] threadID in
+            self?.requestConfirmedResetThreadToFirstTurn(threadID: threadID, coordinator: coordinator)
         }
 
         agentWorkspace.onArchiveThread = { [weak self, weak coordinator] threadID, archived in
@@ -8207,12 +8290,14 @@ extension AppStore {
     private func startQuotaIdleMonitor(coordinator: AgentServicesCoordinator) {
         coordinator.quotaIdleRefreshTask?.cancel()
         coordinator.quotaIdleRefreshTask = Task { [weak self, weak coordinator] in
-            if let self {
+            if let self, let coordinator {
+                await self.runDailyThreadResetsIfNeeded(coordinator: coordinator)
                 await self.runCodeBuddyAutoDailyCheckInIfNeeded()
             }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled, let self, let coordinator else { break }
+                await self.runDailyThreadResetsIfNeeded(coordinator: coordinator)
                 await self.runCodeBuddyAutoDailyCheckInIfNeeded()
                 let hasRunning = self.agentWorkspace.threads.contains(where: \.isRunning)
                 if Self.shouldTriggerIdleQuotaRefresh(
@@ -8239,13 +8324,147 @@ extension AppStore {
                 let allEntries = await coordinator.orchestration.threadIndexEntries(includeArchived: true)
                 await coordinator.relayService.reconcileAgentActivities(entries: allEntries)
                 pendingWakeCheckInTask?.cancel()
-                pendingWakeCheckInTask = Task { [weak self] in
+                pendingWakeCheckInTask = Task { [weak self, weak coordinator] in
                     try? await Task.sleep(for: .seconds(5))
-                    guard !Task.isCancelled, let self else { return }
+                    guard !Task.isCancelled, let self, let coordinator else { return }
+                    await self.runDailyThreadResetsIfNeeded(coordinator: coordinator)
                     await self.runCodeBuddyAutoDailyCheckInIfNeeded()
                 }
             }
         }
+    }
+
+    private func startDayChangedObserver(coordinator: AgentServicesCoordinator) {
+        coordinator.dayChangedObserverTask?.cancel()
+        coordinator.dayChangedObserverTask = Task { [weak self, weak coordinator] in
+            let notifications = NotificationCenter.default.notifications(named: .NSCalendarDayChanged)
+            for await _ in notifications {
+                guard !Task.isCancelled, let self, let coordinator else { break }
+                await self.runDailyThreadResetsIfNeeded(coordinator: coordinator)
+            }
+        }
+    }
+
+    /// Scans all threads opted into daily midnight reset and resets those that are due and currently idle.
+    func runDailyThreadResetsIfNeeded(
+        coordinator: AgentServicesCoordinator,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) async {
+        let entries = await coordinator.orchestration.threadIndexEntries(includeArchived: false)
+        let candidateIDs: [UUID] = entries.compactMap { entry in
+            guard entry.dailyResetKeepFirstTurnEnabled == true else { return nil }
+            let isBusy = entry.isRunning
+                || entry.latestTurnStatus == .waitingApproval
+                || entry.pendingInputKind != nil
+                || (entry.queuedMessageCount ?? 0) > 0
+            let decision = ThreadDailyResetPolicy.evaluate(
+                enabled: true,
+                lastResetDateKey: entry.lastDailyResetDateKey,
+                isArchived: entry.isArchived,
+                isSettled: entry.isSettled,
+                isBusy: isBusy,
+                turnCount: entry.turnCount,
+                now: now,
+                timeZone: timeZone
+            )
+            switch decision {
+            case .resetToFirstTurn, .markAlreadyClean:
+                return entry.id
+            case .notDue, .deferredWhileBusy:
+                return nil
+            }
+        }
+        for threadID in candidateIDs {
+            await runDailyThreadResetIfNeeded(
+                forThreadID: threadID,
+                coordinator: coordinator,
+                now: now,
+                timeZone: timeZone
+            )
+        }
+    }
+
+    func runDailyThreadResetIfNeeded(
+        forThreadID threadID: UUID,
+        coordinator: AgentServicesCoordinator,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) async {
+        guard coordinator.inFlightDailyResetThreadIDs.insert(threadID).inserted else { return }
+        defer { coordinator.inFlightDailyResetThreadIDs.remove(threadID) }
+        let previousTurnCount = agentWorkspace.thread(forID: threadID)?.persistedTurnCount ?? 0
+        if let updated = await coordinator.orchestration.performScheduledDailyResetIfDue(
+            threadID: threadID,
+            now: now,
+            timeZone: timeZone
+        ), updated.turns.count < previousTurnCount {
+            agentWorkspace.clearTimelineScrollMemory(for: threadID)
+        }
+    }
+
+    private func requestConfirmedResetThreadToFirstTurn(
+        threadID: UUID,
+        coordinator: AgentServicesCoordinator?
+    ) {
+        guard let coordinator else { return }
+        guard let thread = agentWorkspace.thread(forID: threadID) else { return }
+        guard thread.persistedTurnCount > 1 else {
+            showToast(L("This session only has one turn.", "该会话目前只有第一轮对话。"))
+            return
+        }
+        let isShared = agentWorkspace.sessionSharesByThreadID[threadID]?.isUsable() == true
+        var warnings: [String] = [
+            L(
+                "Removes turn 2 and all subsequent turns, keeping only the first turn.",
+                "将清空第 2 轮及之后的所有对话内容，仅保留第 1 轮对话。"
+            ),
+            L(
+                "Local code files will not be modified.",
+                "不会修改任何本地代码文件。"
+            ),
+        ]
+        if isShared {
+            warnings.append(L(
+                "The share link stays valid and visitors will see the reset conversation.",
+                "分享链接保持有效，访客刷新后将直接看到清空后的界面。"
+            ))
+        }
+        var request = DialogRequest(
+            style: .destructive,
+            symbol: "clock.arrow.2.circlepath",
+            title: L("Reset to First Turn?", "重置为仅保留首轮？"),
+            message: L(
+                "Reset \"\(thread.title)\" now so only its first turn remains?",
+                "立即重置「\(thread.title)」，仅保留第一轮对话？"
+            ),
+            warnings: warnings,
+            confirmTitle: L("Reset Now", "立即重置")
+        )
+        request.onConfirm = { [weak self, weak coordinator] in
+            Task { @MainActor [weak self, weak coordinator] in
+                guard let self, let coordinator else { return }
+                let isDailyResetEnabled = self.agentWorkspace.thread(forID: threadID)?.dailyResetKeepFirstTurnEnabled == true
+                let dateKey = isDailyResetEnabled
+                    ? ThreadDailyResetPolicy.localDateKey(for: Date())
+                    : nil
+                do {
+                    _ = try await coordinator.orchestration.execute(
+                        .resetThreadToFirstTurn(threadID: threadID, recordDailyResetDateKey: dateKey)
+                    )
+                    self.agentWorkspace.clearTimelineScrollMemory(for: threadID)
+                    self.showToast(L("Reset to first turn", "已重置为仅保留首轮"))
+                } catch {
+                    self.showToast(L("Failed to reset session", "重置会话失败"))
+                }
+            }
+        }
+        presentConfirmation(
+            request,
+            coordinator: coordinator,
+            alertStyle: .warning,
+            preferredDetachedWindow: activeDetachedConfirmationWindow(coordinator: coordinator)
+        )
     }
 
     private func runCodeBuddyAutoDailyCheckInIfNeeded() async {
@@ -11402,10 +11621,13 @@ extension AppStore {
                 )
             }
             if isAutoTriggered {
-                if isFollowUpReview {
-                    self.showChangedFilesAIFeedback(L("Auto AI Code Review continued in existing review session · Click status badge to open", "自动 AI 审查已在原审查会话中继续完成，点击状态即可查看"))
-                } else {
-                    self.showChangedFilesAIFeedback(L("Auto AI Code Review finished · Click status badge to open", "自动 AI 审查已完成，点击状态即可打开审查会话"))
+                let isSourceMuted = self.agentWorkspace.thread(forID: threadID)?.isMuted == true
+                if !isSourceMuted {
+                    if isFollowUpReview {
+                        self.showChangedFilesAIFeedback(L("Auto AI Code Review continued in existing review session · Click status badge to open", "自动 AI 审查已在原审查会话中继续完成，点击状态即可查看"))
+                    } else {
+                        self.showChangedFilesAIFeedback(L("Auto AI Code Review finished · Click status badge to open", "自动 AI 审查已完成，点击状态即可打开审查会话"))
+                    }
                 }
             } else {
                 self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to open the conversation", "AI 审查已完成，点击状态即可打开审查会话"))

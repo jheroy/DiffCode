@@ -41,6 +41,10 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable, T
     var isPinned: Bool
     var pinnedAt: Date?
     var isArchived: Bool
+    var isStowed: Bool?
+    var isMuted: Bool?
+    var dailyResetKeepFirstTurnEnabled: Bool?
+    var lastDailyResetDateKey: String?
     var hasUnread: Bool
     var isRunning: Bool
     var latestTurnStatus: AgentTurnStatus?
@@ -123,6 +127,10 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable, T
         self.isPinned = record.isPinned
         self.pinnedAt = record.pinnedAt
         self.isArchived = record.isArchived
+        self.isStowed = record.isStowed ? true : nil
+        self.isMuted = record.isMuted ? true : nil
+        self.dailyResetKeepFirstTurnEnabled = record.dailyResetKeepFirstTurnEnabled ? true : nil
+        self.lastDailyResetDateKey = record.lastDailyResetDateKey
         self.hasUnread = record.hasUnread
         self.isRunning = record.isRunning
         self.latestTurnStatus = record.latestTurnStatus
@@ -221,6 +229,10 @@ struct ThreadIndexEntry: Identifiable, Codable, Equatable, Hashable, Sendable, T
             || isPinned != other.isPinned
             || pinnedAt != other.pinnedAt
             || isArchived != other.isArchived
+            || (isStowed ?? false) != (other.isStowed ?? false)
+            || (isMuted ?? false) != (other.isMuted ?? false)
+            || (dailyResetKeepFirstTurnEnabled ?? false) != (other.dailyResetKeepFirstTurnEnabled ?? false)
+            || lastDailyResetDateKey != other.lastDailyResetDateKey
             || hasUnread != other.hasUnread
             || isRunning != other.isRunning
             || latestTurnStatus != other.latestTurnStatus
@@ -307,6 +319,10 @@ extension AgentThreadRecord {
             isPinned: entry.isPinned,
             pinnedAt: entry.pinnedAt,
             isArchived: entry.isArchived,
+            isStowed: entry.isStowed ?? false,
+            isMuted: entry.isMuted ?? false,
+            dailyResetKeepFirstTurnEnabled: entry.dailyResetKeepFirstTurnEnabled ?? false,
+            lastDailyResetDateKey: entry.lastDailyResetDateKey,
             hasUnread: entry.hasUnread,
             isRunning: entry.isRunning,
             latestTurnStatus: entry.latestTurnStatus,
@@ -1047,8 +1063,90 @@ actor ThreadStore {
     @discardableResult
     func archive(id: UUID, archived: Bool) throws -> AgentThreadRecord? {
         guard var record = loadRecord(id: id) else { return nil }
+        let wasArchived = record.isArchived
         record.isArchived = archived
+        // Unarchiving a thread opted into daily reset refreshes today's baseline so returning to inspect
+        // older turns does not immediately wipe them within the next 30-second scheduler tick.
+        if wasArchived && !archived && record.dailyResetKeepFirstTurnEnabled {
+            record.lastDailyResetDateKey = ThreadDailyResetPolicy.localDateKey(for: Date())
+        }
         record.updatedAt = Date()
+        try save(record)
+        return record
+    }
+
+    @discardableResult
+    func setStowed(id: UUID, stowed: Bool) throws -> AgentThreadRecord? {
+        guard var record = loadRecord(id: id) else { return nil }
+        var changed = false
+        if record.isStowed != stowed {
+            record.isStowed = stowed
+            changed = true
+        }
+        // Stowing and pinning are mutually exclusive so a stowed thread does not stay pinned in the collapsed group.
+        if stowed && (record.isPinned || record.pinnedAt != nil) {
+            record.isPinned = false
+            record.pinnedAt = nil
+            changed = true
+        }
+        guard changed else { return record }
+        try save(record)
+        return record
+    }
+
+    @discardableResult
+    func setMuted(id: UUID, muted: Bool) throws -> AgentThreadRecord? {
+        guard var record = loadRecord(id: id) else { return nil }
+        var changed = false
+        if record.isMuted != muted {
+            record.isMuted = muted
+            changed = true
+        }
+        // Enabling mute clears any stale non-failure unread dot immediately while keeping error unread intact.
+        let isFailed = (record.latestTurnStatus ?? record.turns.last?.status)?.isFailed == true
+        if muted, record.hasUnread, !isFailed {
+            record.hasUnread = false
+            changed = true
+        }
+        if changed {
+            try save(record)
+        }
+        return record
+    }
+
+    @discardableResult
+    func setDailyResetKeepFirstTurn(
+        id: UUID,
+        enabled: Bool,
+        baselineDateKey: String?
+    ) throws -> AgentThreadRecord? {
+        guard var record = loadRecord(id: id) else { return nil }
+        var changed = false
+        if record.dailyResetKeepFirstTurnEnabled != enabled {
+            record.dailyResetKeepFirstTurnEnabled = enabled
+            changed = true
+        }
+        if enabled {
+            let targetKey = record.lastDailyResetDateKey ?? baselineDateKey
+            if record.lastDailyResetDateKey != targetKey {
+                record.lastDailyResetDateKey = targetKey
+                changed = true
+            }
+        } else if record.lastDailyResetDateKey != nil {
+            record.lastDailyResetDateKey = nil
+            changed = true
+        }
+        if changed {
+            try save(record)
+        }
+        return record
+    }
+
+    @discardableResult
+    func recordDailyResetDateKey(id: UUID, dateKey: String) throws -> AgentThreadRecord? {
+        guard var record = loadRecord(id: id) else { return nil }
+        guard record.lastDailyResetDateKey != dateKey else { return record }
+        record.lastDailyResetDateKey = dateKey
         try save(record)
         return record
     }
@@ -1058,11 +1156,18 @@ actor ThreadStore {
         guard var record = loadRecord(id: id) else { return nil }
         if pinned {
             if record.isPinned {
-                if record.pinnedAt != nil {
-                    return record
+                var changed = false
+                if record.pinnedAt == nil {
+                    freezeLegacyPinnedAtIfNeeded(&record)
+                    changed = true
                 }
-                freezeLegacyPinnedAtIfNeeded(&record)
-                try save(record)
+                if record.isStowed {
+                    record.isStowed = false
+                    changed = true
+                }
+                if changed {
+                    try save(record)
+                }
                 return record
             }
             let nowSec = floor(Date().timeIntervalSince1970)
@@ -1075,6 +1180,8 @@ actor ThreadStore {
             let assignedSec = maxExistingPinnedSec.map { max(nowSec, $0 + 1.0) } ?? nowSec
             record.isPinned = true
             record.pinnedAt = Date(timeIntervalSince1970: assignedSec)
+            // Pinning automatically unstows the thread so it returns to the main active list.
+            record.isStowed = false
         } else {
             guard record.isPinned || record.pinnedAt != nil else {
                 return record

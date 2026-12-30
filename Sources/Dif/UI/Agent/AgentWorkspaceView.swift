@@ -244,6 +244,10 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable, ThreadPinSortable
     let isPinned: Bool
     let pinnedAt: Date?
     let isArchived: Bool
+    let isStowed: Bool
+    let isMuted: Bool
+    let dailyResetKeepFirstTurnEnabled: Bool
+    let persistedTurnCount: Int
     let isSettled: Bool
     let hasUnread: Bool
     let latestTurnStatus: AgentTurnStatus?
@@ -263,6 +267,10 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable, ThreadPinSortable
 
     var isNestedChildThread: Bool {
         origin.isChildThread || spawnedByThreadID != nil || reviewSourceThreadID != nil
+    }
+
+    var showsUnreadIndicator: Bool {
+        hasUnread && (!isMuted || latestTurnStatus?.isFailed == true)
     }
 
     static func resolvedChildSubagentStatus(for thread: AgentThreadRecord) -> AgentSubagentStatus {
@@ -339,6 +347,10 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable, ThreadPinSortable
         self.isPinned = thread.isPinned
         self.pinnedAt = thread.pinnedAt
         self.isArchived = thread.isArchived
+        self.isStowed = thread.isStowed
+        self.isMuted = thread.isMuted
+        self.dailyResetKeepFirstTurnEnabled = thread.dailyResetKeepFirstTurnEnabled
+        self.persistedTurnCount = thread.persistedTurnCount
         self.isSettled = thread.isSettled
         self.hasUnread = thread.hasUnread
         self.latestTurnStatus = (thread.latestTurnStatus == .waitingApproval)
@@ -390,6 +402,10 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable, ThreadPinSortable
             && lhs.isPinned == rhs.isPinned
             && lhs.pinnedAt == rhs.pinnedAt
             && lhs.isArchived == rhs.isArchived
+            && lhs.isStowed == rhs.isStowed
+            && lhs.isMuted == rhs.isMuted
+            && lhs.dailyResetKeepFirstTurnEnabled == rhs.dailyResetKeepFirstTurnEnabled
+            && lhs.persistedTurnCount == rhs.persistedTurnCount
             && lhs.isSettled == rhs.isSettled
             && lhs.hasUnread == rhs.hasUnread
             && lhs.latestTurnStatus == rhs.latestTurnStatus
@@ -425,6 +441,10 @@ struct SidebarThreadSummary: Identifiable, Hashable, Sendable, ThreadPinSortable
         hasher.combine(isPinned)
         hasher.combine(pinnedAt)
         hasher.combine(isArchived)
+        hasher.combine(isStowed)
+        hasher.combine(isMuted)
+        hasher.combine(dailyResetKeepFirstTurnEnabled)
+        hasher.combine(persistedTurnCount)
         hasher.combine(isSettled)
         hasher.combine(hasUnread)
         hasher.combine(latestTurnStatus)
@@ -501,6 +521,13 @@ struct SidebarChildThreadItem: Identifiable, Hashable, Sendable {
     var sharePendingApprovalCount: Int {
         if case .thread(let summary) = kind { return summary.sharePendingApprovalCount }
         return 0
+    }
+
+    var showsUnreadIndicator: Bool {
+        if case .thread(let summary) = kind {
+            return summary.showsUnreadIndicator || (hasUnread && status == .failed)
+        }
+        return hasUnread
     }
 
     init(
@@ -731,6 +758,23 @@ final class AgentWorkspaceViewModel {
     @ObservationIgnored private var isRestoringRememberedSideChat: Bool = false
     /// Source thread IDs whose forked child tree is currently collapsed in `SidebarView` (expanded by default).
     var collapsedSidebarForkParentIDs: Set<UUID> = []
+    /// Stowed-group keys (`"project:<uuid>"` or `"unlinked"`) currently expanded in `SidebarView` (collapsed by default).
+    var expandedSidebarStowedGroupKeys: Set<String> = []
+
+    func toggleSidebarStowedGroup(_ key: String) {
+        if expandedSidebarStowedGroupKeys.contains(key) {
+            expandedSidebarStowedGroupKeys.remove(key)
+        } else {
+            expandedSidebarStowedGroupKeys.insert(key)
+        }
+    }
+
+    func pruneSidebarStowedGroups(keeping activeKeys: Set<String>) {
+        let pruned = expandedSidebarStowedGroupKeys.intersection(activeKeys)
+        if pruned != expandedSidebarStowedGroupKeys {
+            expandedSidebarStowedGroupKeys = pruned
+        }
+    }
     /// Thread IDs that currently hold non-empty unsent composer text or attachments.
     /// Only changes on empty <-> non-empty transitions so typing does not redraw the sidebar on every keystroke.
     private(set) var sidebarThreadIDsWithUnsentDraft: Set<UUID> = []
@@ -1696,6 +1740,10 @@ final class AgentWorkspaceViewModel {
     var onRenameThread: ((UUID, String) -> Void)?
     var onRegenerateThreadTitle: ((UUID) -> Void)?
     var onPinThread: ((UUID, Bool) -> Void)?
+    var onStowThread: ((UUID, Bool) -> Void)?
+    var onMuteThread: ((UUID, Bool) -> Void)?
+    var onSetThreadDailyResetKeepFirstTurn: ((UUID, Bool) -> Void)?
+    var onResetThreadToFirstTurn: ((UUID) -> Void)?
     var onArchiveThread: ((UUID, Bool) -> Void)?
     var onDeleteThread: ((UUID) -> Void)?
     var onDeleteThreads: (([UUID]) -> Void)?
@@ -4719,6 +4767,8 @@ struct AgentWorkspaceView: View {
                             ? L("Unpin Thread", "取消置顶")
                             : L("Pin Thread", "置顶会话")
                     )
+
+                    AgentThreadMuteAndDailyResetToolbarControls(viewModel: viewModel, thread: thread)
                 }
 
                 Button {
@@ -5733,6 +5783,99 @@ private struct AgentProviderQuotaDetailPopover: View {
     }
 }
 
+/// Shared toolbar buttons for Do Not Disturb and Daily 00:00 Reset status (reused across main and standalone headers).
+struct AgentThreadMuteAndDailyResetToolbarControls: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord
+
+    var body: some View {
+        Button {
+            viewModel.onMuteThread?(thread.id, !thread.isMuted)
+        } label: {
+            Image(systemName: thread.isMuted ? "bell.slash.fill" : "bell")
+                .font(.ui(size: 10.5, weight: .medium))
+                .foregroundStyle(thread.isMuted ? Color.difAccent : Color.difText2)
+                .frame(width: UI.s(22), height: UI.s(22))
+                .liquidGlassControl(thread.isMuted ? .accent : .neutral, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .difHelp(
+            thread.isMuted
+                ? L("Do Not Disturb On — completion alerts muted; errors & confirmations still alert", "免打扰已开启 — 关闭完成提醒，报错与需要确认时仍会提醒")
+                : L("Enable Do Not Disturb — mute completion alerts while keeping errors & confirmations", "开启免打扰 — 关闭完成提醒，报错与需要确认时仍会提醒")
+        )
+
+        if thread.dailyResetKeepFirstTurnEnabled {
+            Button {
+                viewModel.onResetThreadToFirstTurn?(thread.id)
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "clock.arrow.2.circlepath")
+                        .font(.ui(size: 10, weight: .medium))
+                    Text("00:00")
+                        .font(.ui(size: 9.5, weight: .semibold, design: .rounded))
+                }
+                .foregroundStyle(Color.difAccent)
+                .padding(.horizontal, 6)
+                .frame(height: UI.s(22))
+                .liquidGlassControl(.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .difHelp(L("Daily 00:00 reset enabled (keeps first turn). Click to reset now.", "已开启每日 00:00 重置（仅保留首轮），点击可立即重置"))
+        }
+    }
+}
+
+/// Shared menu items for stow, Do Not Disturb, and daily midnight reset actions.
+struct AgentThreadLifecycleMenuItems: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord
+
+    var body: some View {
+        if !thread.isSettled && !thread.isArchived {
+            Button {
+                viewModel.onStowThread?(thread.id, !thread.isStowed)
+            } label: {
+                Label(
+                    thread.isStowed ? L("Unstow Thread", "取消收起") : L("Stow Thread", "收起会话"),
+                    systemImage: thread.isStowed ? "tray.and.arrow.up" : "tray.and.arrow.down"
+                )
+            }
+        }
+
+        Button {
+            viewModel.onMuteThread?(thread.id, !thread.isMuted)
+        } label: {
+            Label(
+                thread.isMuted ? L("Disable Do Not Disturb", "关闭免打扰") : L("Enable Do Not Disturb", "开启免打扰"),
+                systemImage: thread.isMuted ? "bell" : "bell.slash"
+            )
+        }
+
+        Button {
+            viewModel.onSetThreadDailyResetKeepFirstTurn?(thread.id, !thread.dailyResetKeepFirstTurnEnabled)
+        } label: {
+            Label(
+                thread.dailyResetKeepFirstTurnEnabled
+                    ? L("Disable Daily 00:00 Reset (Keep 1st Turn)", "关闭每日 00:00 重置（仅保留首轮）")
+                    : L("Enable Daily 00:00 Reset (Keep 1st Turn)", "开启每日 00:00 重置（仅保留首轮）"),
+                systemImage: "clock.arrow.2.circlepath"
+            )
+        }
+
+        if thread.persistedTurnCount > 1 {
+            Button {
+                viewModel.onResetThreadToFirstTurn?(thread.id)
+            } label: {
+                Label(
+                    L("Reset to First Turn Now…", "立即重置为仅保留首轮…"),
+                    systemImage: "arrow.counterclockwise"
+                )
+            }
+        }
+    }
+}
+
 /// Shared menu items for thread actions (reused by header menu and standalone window right-click menu).
 struct AgentThreadContextMenuItems: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
@@ -5784,6 +5927,8 @@ struct AgentThreadContextMenuItems: View {
                     systemImage: thread.isPinned ? "pin.slash" : "pin"
                 )
             }
+
+            AgentThreadLifecycleMenuItems(viewModel: viewModel, thread: thread)
         }
 
         if AgentWorkspaceViewModel.supportsForking(origin: thread.origin), viewModel.onForkThread != nil {
@@ -5935,7 +6080,7 @@ struct AgentThreadSwitcherMenu: View {
                     AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
                 } else if let currentThread, currentThread.isRunning {
                     AlmaWorkingDotGrid(phase: AlmaDotIndicatorPhase.resolve(for: currentThread))
-                } else if currentThread?.hasUnread == true {
+                } else if currentThread?.showsUnreadIndicator == true {
                     Circle()
                         .fill(Color.difAccent)
                         .frame(width: 6.5, height: 6.5)
@@ -6079,6 +6224,8 @@ struct AgentThreadActionsMenu: View {
                         systemImage: thread.isPinned ? "pin.slash" : "pin"
                     )
                 }
+
+                AgentThreadLifecycleMenuItems(viewModel: viewModel, thread: thread)
             }
 
             if AgentWorkspaceViewModel.supportsForking(origin: thread.origin), viewModel.onForkThread != nil {

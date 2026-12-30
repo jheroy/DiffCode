@@ -330,6 +330,52 @@ struct AgentSessionSharePopover: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
+                    let dailyResetBinding = Binding<Bool>(
+                        get: {
+                            viewModel.thread(forID: thread.id)?.dailyResetKeepFirstTurnEnabled
+                                ?? thread.dailyResetKeepFirstTurnEnabled
+                        },
+                        set: { newValue in
+                            viewModel.onSetThreadDailyResetKeepFirstTurn?(thread.id, newValue)
+                        }
+                    )
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(L("Daily 00:00 Reset (Keep 1st Turn)", "每日 00:00 自动重置（仅保留首轮）"))
+                                .font(.ui(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.difText)
+                            Text(L(
+                                "Clears turn 2 onward at midnight when idle, keeping the first turn and share link intact.",
+                                "每天 00:00 空闲时清空第 2 轮及之后内容，保留首轮对话，永久链接不变。"
+                            ))
+                            .font(.ui(size: 10.5))
+                            .foregroundStyle(Color.difText3)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        Toggle("", isOn: dailyResetBinding)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+
+                    let currentTurnCount = viewModel.thread(forID: thread.id)?.persistedTurnCount ?? thread.persistedTurnCount
+                    if currentTurnCount > 1 {
+                        HStack {
+                            Spacer()
+                            Button {
+                                viewModel.onResetThreadToFirstTurn?(thread.id)
+                            } label: {
+                                Label(L("Reset to First Turn Now", "立即重置为仅保留首轮"), systemImage: "clock.arrow.2.circlepath")
+                                    .font(.ui(size: 10.5, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(L("AI Risk Verification", "模型风险验证自动放行"))

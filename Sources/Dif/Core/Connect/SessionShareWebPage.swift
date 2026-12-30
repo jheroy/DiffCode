@@ -686,6 +686,10 @@ enum SessionShareWebPage {
   let questionErrors = {}; // { [requestId]: string }
   let loadedOlderTurns = [];
   let loadedStartIndex = null;
+  let lastTotalTurnsCount = null;
+  let lastVisibleTurnIds = [];
+  let historyEpoch = 0;
+  let needsHistoryResetOnNextSnapshot = false;
   let isLoadingOlder = false;
   let hasCompletedInitialScroll = false;
 
@@ -824,6 +828,9 @@ enum SessionShareWebPage {
       eventSource.close();
       eventSource = null;
     }
+    if (currentSnapshot) {
+      needsHistoryResetOnNextSnapshot = true;
+    }
     const dot = $("liveDot");
     dot.className = "live-dot reconnecting";
     const es = new EventSource("/api/share/stream?s=" + encodeURIComponent(shareId));
@@ -848,6 +855,7 @@ enum SessionShareWebPage {
     });
     es.onerror = () => {
       dot.className = "live-dot reconnecting";
+      needsHistoryResetOnNextSnapshot = true;
     };
   }
 
@@ -906,6 +914,7 @@ enum SessionShareWebPage {
   async function loadOlderHistory() {
     if (isLoadingOlder || loadedStartIndex === null || loadedStartIndex <= 0 || !currentSnapshot) return;
     isLoadingOlder = true;
+    const epoch = historyEpoch;
     renderTimeline(currentSnapshot);
 
     const scrollEl = $("timelineScroll");
@@ -917,8 +926,10 @@ enum SessionShareWebPage {
         "&limit=15",
         { credentials: "same-origin", cache: "no-store" }
       );
+      if (epoch !== historyEpoch) return;
       if (!resp.ok) return;
       const page = await resp.json().catch(() => null);
+      if (epoch !== historyEpoch) return;
       if (!page || !Array.isArray(page.turns)) return;
 
       const prevScrollHeight = scrollEl.scrollHeight;
@@ -957,18 +968,59 @@ enum SessionShareWebPage {
     scrollToBottom(true);
   });
 
+  function pruneQuestionStateForSnapshot(snap) {
+    const validRequestIds = new Set();
+    const turns = Array.isArray(snap.turns) ? snap.turns : [];
+    for (const turn of turns) {
+      const prompts = Array.isArray(turn.questionPrompts) ? turn.questionPrompts : [];
+      for (const prompt of prompts) {
+        if (prompt && prompt.requestId) validRequestIds.add(prompt.requestId);
+      }
+    }
+    for (const reqId of Object.keys(questionDrafts)) {
+      if (!validRequestIds.has(reqId)) delete questionDrafts[reqId];
+    }
+    for (const reqId of Object.keys(questionErrors)) {
+      if (!validRequestIds.has(reqId)) delete questionErrors[reqId];
+    }
+  }
+
   function applySnapshot(snap) {
     const scrollEl = $("timelineScroll");
     const isInitial = !hasCompletedInitialScroll;
     const wasNearBottom = isInitial || (scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight) < 140;
     currentSnapshot = snap;
 
+    const liveTurns = Array.isArray(snap.turns) ? snap.turns : [];
+    const liveTurnIds = liveTurns.map((t) => t.id);
     const snapStart = typeof snap.startTurnIndex === "number" ? snap.startTurnIndex : 0;
-    if (loadedStartIndex === null) {
+    const snapTotal = typeof snap.totalTurnsCount === "number"
+      ? snap.totalTurnsCount
+      : liveTurns.length;
+    const turnsShrank = lastTotalTurnsCount !== null && snapTotal < lastTotalTurnsCount;
+    const previousStart = lastTotalTurnsCount !== null ? Math.max(0, lastTotalTurnsCount - lastVisibleTurnIds.length) : null;
+    const incompatibleTimeline = previousStart !== null
+      && lastVisibleTurnIds.length > 0
+      && liveTurnIds.length > 0
+      && snapStart <= previousStart
+      && !liveTurnIds.includes(lastVisibleTurnIds[0]);
+    const didResetHistory = needsHistoryResetOnNextSnapshot
+      || turnsShrank
+      || incompatibleTimeline
+      || (snapStart === 0 && loadedOlderTurns.length > 0);
+    if (didResetHistory) {
+      needsHistoryResetOnNextSnapshot = false;
+      historyEpoch += 1;
+      loadedOlderTurns = [];
+      loadedStartIndex = snapStart;
+      pruneQuestionStateForSnapshot(snap);
+    } else if (loadedStartIndex === null) {
       loadedStartIndex = snapStart;
     } else if (snapStart < loadedStartIndex) {
       loadedStartIndex = snapStart;
     }
+    lastTotalTurnsCount = snapTotal;
+    lastVisibleTurnIds = liveTurnIds;
 
     document.title = (snap.threadTitle || "共享会话") + " · DiffCode";
     $("headerTitle").textContent = snap.threadTitle || "共享会话";
@@ -989,7 +1041,7 @@ enum SessionShareWebPage {
         scrollToBottom(false);
         setTimeout(() => scrollToBottom(false), 60);
       });
-    } else if (wasNearBottom) {
+    } else if (wasNearBottom || turnsShrank || incompatibleTimeline) {
       requestAnimationFrame(() => scrollToBottom(false));
     } else {
       updateScrollBottomButton();

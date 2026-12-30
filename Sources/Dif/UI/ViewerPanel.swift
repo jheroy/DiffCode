@@ -668,8 +668,8 @@ private struct AgentPaneToggle: View {
     var body: some View {
         let threads = store.agentWorkspace.threads
         let hasRunning = threads.contains(where: \.isRunning)
-        let hasWaiting = threads.contains(where: { $0.latestTurnStatus == .waitingApproval })
-        let hasUnread = threads.contains(where: \.hasUnread)
+        let hasWaiting = threads.contains(where: { $0.latestTurnStatus == .waitingApproval || $0.pendingInputKind != nil })
+        let hasUnread = threads.contains(where: \.showsUnreadIndicator)
         let isReturnToAgentInReplaceMode = store.settings.agentLayoutMode == .replaceViewer
         IconButton(
             symbol: isReturnToAgentInReplaceMode ? "sparkles" : "bubble.left.and.text.bubble.right",

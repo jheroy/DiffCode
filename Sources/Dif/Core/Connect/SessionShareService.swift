@@ -89,6 +89,8 @@ actor SessionShareService {
     private var sharesByID: [String: SessionShareRecord] = [:]
     private var shareIDByThreadID: [UUID: String] = [:]
     private var guestMessagesByID: [UUID: SessionShareGuestMessage] = [:]
+    /// Last hydrated turn IDs observed per active share so rewind/reset detection only fires when turns are actually removed.
+    private var lastSeenTurnIDsByShareID: [String: [UUID]] = [:]
 
     private var desktopContinuations: [UUID: AsyncStream<SessionShareDesktopEvent>.Continuation] = [:]
     private var guestSubscribers: [UUID: GuestStreamSubscriber] = [:]
@@ -357,6 +359,9 @@ actor SessionShareService {
         )
         sharesByID[shareID] = record
         shareIDByThreadID[threadID] = shareID
+        if let currentThread = await orchestration.thread(id: threadID), currentThread.isBodyHydrated {
+            lastSeenTurnIDsByShareID[shareID] = currentThread.turns.map(\.id)
+        }
         persistState()
         emitDesktopStateChanged()
         scheduleNextExpiryCleanup(now: now)
@@ -379,6 +384,7 @@ actor SessionShareService {
                 shareIDByThreadID.removeValue(forKey: share.threadID)
             }
         }
+        lastSeenTurnIDsByShareID.removeValue(forKey: shareID)
         // Cancel pending risk tasks and dismiss pending messages for this share.
         for (msgID, var msg) in guestMessagesByID where msg.shareID == shareID {
             riskCheckTasks[msgID]?.cancel()
@@ -1006,6 +1012,10 @@ actor SessionShareService {
             messageID: messageID
         )
 
+        if thread.isBodyHydrated {
+            recordSeenTurnIDs(thread.turns.map(\.id), forShareID: share.id)
+        }
+
         let initialStatus: SessionShareGuestMessageStatus = share.enableRiskCheck ? .checking : .pendingApproval
         let manualVerdict: SessionShareRiskVerdict? = share.enableRiskCheck ? nil : SessionShareRiskVerdict(
             isRisky: false,
@@ -1132,6 +1142,10 @@ actor SessionShareService {
         let summaryText = ([headerLine] + summaryLines).joined(separator: "\n")
 
         let messageID = UUID()
+        if thread.isBodyHydrated {
+            recordSeenTurnIDs(thread.turns.map(\.id), forShareID: share.id)
+        }
+
         let initialStatus: SessionShareGuestMessageStatus = share.enableRiskCheck ? .checking : .pendingApproval
         let manualVerdict: SessionShareRiskVerdict? = share.enableRiskCheck ? nil : SessionShareRiskVerdict(
             isRisky: false,
@@ -1275,6 +1289,10 @@ actor SessionShareService {
             affectedThreadID = record.id
             if record.isArchived {
                 shouldCloseShare = true
+            } else if let activeShareID = shareIDByThreadID[record.id],
+                      reconcileGuestMessagesAfterThreadUpdate(record: record, shareID: activeShareID) {
+                persistState()
+                emitDesktopStateChanged()
             }
         case .threadDeleted(let threadID):
             affectedThreadID = threadID
@@ -1290,9 +1308,13 @@ actor SessionShareService {
                 persistState()
                 emitDesktopStateChanged()
             }
-        case .turnStarted(let threadID, _),
-             .turnDelta(let threadID, _, _),
-             .turnFinished(let threadID, _),
+        case .turnStarted(let threadID, let turn),
+             .turnFinished(let threadID, let turn):
+            affectedThreadID = threadID
+            if let activeShareID = shareIDByThreadID[threadID] {
+                recordSeenTurnIDs([turn.id], forShareID: activeShareID)
+            }
+        case .turnDelta(let threadID, _, _),
              .runtimeRequestOpened(let threadID, _, _, _, _, _),
              .checkpointRestored(let threadID, _, _):
             affectedThreadID = threadID
@@ -1335,6 +1357,74 @@ actor SessionShareService {
             guard let self else { return }
             await self.flushScheduledSnapshotPush(threadID: threadID, shareID: shareID)
         }
+    }
+
+    private func recordSeenTurnIDs(_ turnIDs: [UUID], forShareID shareID: String) {
+        guard !turnIDs.isEmpty else { return }
+        var seen = lastSeenTurnIDsByShareID[shareID] ?? []
+        var seenSet = Set(seen)
+        for id in turnIDs where seenSet.insert(id).inserted {
+            seen.append(id)
+        }
+        lastSeenTurnIDsByShareID[shareID] = seen
+    }
+
+    /// Prunes stale guest messages whose dispatched turns or runtime questions were removed by a rewind or daily reset.
+    private func reconcileGuestMessagesAfterThreadUpdate(
+        record: AgentThreadRecord,
+        shareID: String
+    ) -> Bool {
+        guard record.isBodyHydrated else { return false }
+        let currentTurnIDs = record.turns.map(\.id)
+        let validTurnIDs = Set(currentTurnIDs)
+        let previousTurnIDs = lastSeenTurnIDsByShareID[shareID]
+        lastSeenTurnIDsByShareID[shareID] = currentTurnIDs
+
+        var activeRequestIDs = Set<String>()
+        for turn in record.turns {
+            for item in turn.items {
+                if case let .runtimeRequest(reqID, _, _, _, _) = item.kind {
+                    activeRequestIDs.insert(reqID)
+                }
+            }
+        }
+
+        // Detect an actual rewind/reset: either a previously seen turn ID disappeared, or (after app restart
+        // before seeing a baseline) an approved guest message references a dispatched turn that no longer exists.
+        let didRemoveTurns: Bool = {
+            if let previousTurnIDs {
+                return previousTurnIDs.contains(where: { !validTurnIDs.contains($0) })
+            }
+            return guestMessagesByID.values.contains { msg in
+                msg.shareID == shareID
+                    && msg.status == .approved
+                    && msg.dispatchedTurnID.map { !validTurnIDs.contains($0) } == true
+            }
+        }()
+
+        var removedAny = false
+        for (msgID, msg) in guestMessagesByID where msg.shareID == shareID {
+            let staleApprovedTurn = msg.status == .approved
+                && msg.dispatchedTurnID.map { !validTurnIDs.contains($0) } == true
+            let staleQuestionResponse = msg.questionResponse.map { !activeRequestIDs.contains($0.requestID) } == true
+            let stalePreResetPlainMessage: Bool = {
+                guard didRemoveTurns, !msg.isQuestionResponse else { return false }
+                switch msg.status {
+                case .checking, .pendingApproval, .dismissed:
+                    return true
+                case .approved:
+                    return false
+                }
+            }()
+            if staleApprovedTurn || staleQuestionResponse || stalePreResetPlainMessage {
+                riskCheckTasks[msgID]?.cancel()
+                riskCheckTasks.removeValue(forKey: msgID)
+                guestMessagesByID.removeValue(forKey: msgID)
+                cleanupAttachments(for: msg)
+                removedAny = true
+            }
+        }
+        return removedAny
     }
 
     private func flushScheduledSnapshotPush(threadID: UUID, shareID: String) async {

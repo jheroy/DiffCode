@@ -888,7 +888,7 @@ struct AgentStandaloneWindowView: View {
                         } else if child.isActive {
                             let tint: Color = child.isSideChat ? .indigo : (child.isReviewChild ? .difAccent : (child.isCLISpawnedChild ? .teal : .difAccent))
                             AlmaWorkingDotGrid(phase: child.dotIndicatorPhase, size: 10.5, tint: tint)
-                        } else if child.hasUnread {
+                        } else if child.showsUnreadIndicator {
                             Circle()
                                 .fill(Color.difAccent)
                                 .frame(width: 5.5, height: 5.5)
@@ -1015,7 +1015,8 @@ struct AgentStandaloneWindowView: View {
             } label: {
                 HStack(spacing: 6) {
                     let hasUnsent = viewModel.sidebarThreadIDsWithUnsentDraft.contains(item.id)
-                    let hasPriorityLeadingStatus = item.pendingInputKind != nil || item.isRunning || hasUnsent || item.hasUnread
+                    let showsUnreadDot = item.showsUnreadIndicator
+                    let hasPriorityLeadingStatus = item.pendingInputKind != nil || item.isRunning || hasUnsent || showsUnreadDot
                     if let pendingInput = item.pendingInputKind {
                         AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
                     } else if item.isRunning {
@@ -1024,7 +1025,7 @@ struct AgentStandaloneWindowView: View {
                         Image(systemName: "square.and.pencil")
                             .font(.ui(size: 10.5, weight: .semibold))
                             .foregroundStyle(Color.orange)
-                    } else if item.hasUnread {
+                    } else if showsUnreadDot {
                         Circle()
                             .fill(Color.difAccent)
                             .frame(width: 6.5, height: 6.5)
@@ -1572,6 +1573,8 @@ struct AgentStandaloneWindowView: View {
                             }
                             .buttonStyle(.plain)
                             .difHelp(thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"))
+
+                            AgentThreadMuteAndDailyResetToolbarControls(viewModel: viewModel, thread: thread)
                         }
 
                         Button {

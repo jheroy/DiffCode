@@ -90,14 +90,43 @@ struct SidebarView: View {
         let collapsedForkParentIDs = AppEnvironment.isAppStore
             ? Set<UUID>()
             : store.agentWorkspace.collapsedSidebarForkParentIDs
+        let expandedStowedGroupKeys = AppEnvironment.isAppStore
+            ? Set<String>()
+            : store.agentWorkspace.expandedSidebarStowedGroupKeys
+        let normalByProject: [UUID: [SidebarThreadSummary]] = AppEnvironment.isAppStore
+            ? [:]
+            : activeByProject.mapValues { $0.filter { !$0.isStowed } }
+        let stowedByProject: [UUID: [SidebarThreadSummary]] = AppEnvironment.isAppStore
+            ? [:]
+            : activeByProject.mapValues { $0.filter(\.isStowed) }
+        let unlinkedNormal = AppEnvironment.isAppStore ? [] : unlinkedActive.filter { !$0.isStowed }
+        let unlinkedStowed = AppEnvironment.isAppStore ? [] : unlinkedActive.filter(\.isStowed)
+        let activeStowedGroupKeys: Set<String> = AppEnvironment.isAppStore ? [] : {
+            var keys = Set<String>()
+            for (pid, list) in stowedByProject where !list.isEmpty {
+                keys.insert(Self.stowedGroupKey(forProjectID: pid))
+            }
+            if !unlinkedStowed.isEmpty {
+                keys.insert(Self.unlinkedStowedGroupKey)
+            }
+            return keys
+        }()
         let forkNodesByProject: [UUID: [SidebarForkTreeNode]] = AppEnvironment.isAppStore
             ? [:]
-            : Dictionary(uniqueKeysWithValues: activeByProject.map { (pid, list) in
+            : Dictionary(uniqueKeysWithValues: normalByProject.map { (pid, list) in
+                (pid, SidebarForkTree.buildNodes(from: list, collapsedParentIDs: collapsedForkParentIDs))
+            })
+        let stowedForkNodesByProject: [UUID: [SidebarForkTreeNode]] = AppEnvironment.isAppStore
+            ? [:]
+            : Dictionary(uniqueKeysWithValues: stowedByProject.map { (pid, list) in
                 (pid, SidebarForkTree.buildNodes(from: list, collapsedParentIDs: collapsedForkParentIDs))
             })
         let unlinkedForkNodes: [SidebarForkTreeNode] = AppEnvironment.isAppStore
             ? []
-            : SidebarForkTree.buildNodes(from: unlinkedActive, collapsedParentIDs: collapsedForkParentIDs)
+            : SidebarForkTree.buildNodes(from: unlinkedNormal, collapsedParentIDs: collapsedForkParentIDs)
+        let unlinkedStowedForkNodes: [SidebarForkTreeNode] = AppEnvironment.isAppStore
+            ? []
+            : SidebarForkTree.buildNodes(from: unlinkedStowed, collapsedParentIDs: collapsedForkParentIDs)
         let expandedSubagentRowCount: Int = AppEnvironment.isAppStore ? 0 : {
             let expandedIDs = store.agentWorkspace.expandedSidebarSubagentParentIDs
             guard !expandedIDs.isEmpty else { return 0 }
@@ -123,11 +152,24 @@ struct SidebarView: View {
                     var visited: Set<UUID> = [node.thread.id]
                     total += countVisibleDescendants(of: node.thread.id, visited: &visited)
                 }
+                let stowedKey = Self.stowedGroupKey(forProjectID: project.id)
+                if expandedStowedGroupKeys.contains(stowedKey) {
+                    for node in stowedForkNodesByProject[project.id] ?? [] where expandedIDs.contains(node.thread.id) {
+                        var visited: Set<UUID> = [node.thread.id]
+                        total += countVisibleDescendants(of: node.thread.id, visited: &visited)
+                    }
+                }
             }
             if !unlinkedGroupCollapsed {
                 for node in unlinkedForkNodes where expandedIDs.contains(node.thread.id) {
                     var visited: Set<UUID> = [node.thread.id]
                     total += countVisibleDescendants(of: node.thread.id, visited: &visited)
+                }
+                if expandedStowedGroupKeys.contains(Self.unlinkedStowedGroupKey) {
+                    for node in unlinkedStowedForkNodes where expandedIDs.contains(node.thread.id) {
+                        var visited: Set<UUID> = [node.thread.id]
+                        total += countVisibleDescendants(of: node.thread.id, visited: &visited)
+                    }
                 }
             }
             return total
@@ -138,9 +180,22 @@ struct SidebarView: View {
                 let project = store.projects[row.index]
                 guard !store.collapsedProjects.contains(project.url.path) else { continue }
                 total += (forkNodesByProject[project.id]?.count ?? 0) + (draftsByProject[project.id]?.count ?? 0)
+                let stowedNodes = stowedForkNodesByProject[project.id] ?? []
+                if !stowedNodes.isEmpty {
+                    total += 1
+                    if expandedStowedGroupKeys.contains(Self.stowedGroupKey(forProjectID: project.id)) {
+                        total += stowedNodes.count
+                    }
+                }
             }
             if !unlinkedGroupCollapsed {
                 total += unlinkedForkNodes.count + unlinkedDrafts.count
+                if !unlinkedStowedForkNodes.isEmpty {
+                    total += 1
+                    if expandedStowedGroupKeys.contains(Self.unlinkedStowedGroupKey) {
+                        total += unlinkedStowedForkNodes.count
+                    }
+                }
             }
             return total
         }()
@@ -172,10 +227,14 @@ struct SidebarView: View {
                         projects(
                             rows: rows,
                             activeByProject: activeByProject,
+                            stowedByProject: stowedByProject,
                             forkNodesByProject: forkNodesByProject,
+                            stowedForkNodesByProject: stowedForkNodesByProject,
                             draftsByProject: draftsByProject,
                             unlinkedActiveThreads: unlinkedActive,
+                            unlinkedStowedThreads: unlinkedStowed,
                             unlinkedForkNodes: unlinkedForkNodes,
+                            unlinkedStowedForkNodes: unlinkedStowedForkNodes,
                             unlinkedDrafts: unlinkedDrafts
                         )
                             .frame(height: height)
@@ -213,10 +272,14 @@ struct SidebarView: View {
                     projects(
                         rows: rows,
                         activeByProject: activeByProject,
+                        stowedByProject: stowedByProject,
                         forkNodesByProject: forkNodesByProject,
+                        stowedForkNodesByProject: stowedForkNodesByProject,
                         draftsByProject: draftsByProject,
                         unlinkedActiveThreads: unlinkedActive,
+                        unlinkedStowedThreads: unlinkedStowed,
                         unlinkedForkNodes: unlinkedForkNodes,
+                        unlinkedStowedForkNodes: unlinkedStowedForkNodes,
                         unlinkedDrafts: unlinkedDrafts
                     )
                         .frame(maxHeight: .infinity)
@@ -224,6 +287,9 @@ struct SidebarView: View {
                 }
                 .islandCard(background: .difSidebar)
             }
+        }
+        .onChange(of: activeStowedGroupKeys) { _, newKeys in
+            store.agentWorkspace.pruneSidebarStowedGroups(keeping: newKeys)
         }
         .task {
             await SidebarRelativeTimeClock.shared.runWhileMounted()
@@ -264,6 +330,12 @@ struct SidebarView: View {
                 onChange(value)
             }
         }
+    }
+
+    static let unlinkedStowedGroupKey = "unlinked"
+
+    static func stowedGroupKey(forProjectID projectID: UUID) -> String {
+        "project:\(projectID.uuidString)"
     }
 
     private enum SidebarPrimaryRowItem: Identifiable {
@@ -313,6 +385,17 @@ struct SidebarView: View {
             hasExpandedGrandchildren: Bool,
             isGrandchildrenExpanded: Bool
         )
+        case stowedGroupHeader(
+            groupKey: String,
+            threadIDs: [UUID],
+            count: Int,
+            isExpanded: Bool,
+            collapsedSessionState: SidebarCollapsedSessionBadgeState,
+            hasSelectedThread: Bool,
+            depth: Int,
+            isWorktreeOwner: Bool,
+            continuingTrunkDepth: Int?
+        )
         case unlinkedHeader(count: Int, collapsedSessionState: SidebarCollapsedSessionBadgeState)
 
         var id: String {
@@ -325,6 +408,8 @@ struct SidebarView: View {
                 return "thread:\(thread.id.uuidString)"
             case .childThread(_, let parentThreadID, let child, _, _, _, _, _, _, _, _, _, _, _):
                 return "child:\(parentThreadID.uuidString):\(child.id)"
+            case .stowedGroupHeader(let groupKey, _, _, _, _, _, _, _, _):
+                return "stowed:\(groupKey)"
             case .unlinkedHeader:
                 return "unlinked-header"
             }
@@ -334,14 +419,19 @@ struct SidebarView: View {
     private func buildPrimaryFlatItems(
         rows: [ProjectTree.Row],
         activeByProject: [UUID: [SidebarThreadSummary]],
+        stowedByProject: [UUID: [SidebarThreadSummary]],
         forkNodesByProject: [UUID: [SidebarForkTreeNode]],
+        stowedForkNodesByProject: [UUID: [SidebarForkTreeNode]],
         draftsByProject: [UUID: [AgentDraftThread]],
         unlinkedActiveThreads: [SidebarThreadSummary],
+        unlinkedStowedThreads: [SidebarThreadSummary],
         unlinkedForkNodes: [SidebarForkTreeNode],
+        unlinkedStowedForkNodes: [SidebarForkTreeNode],
         unlinkedDrafts: [AgentDraftThread],
         childThreadsByParent: [UUID: [SidebarChildThreadItem]],
         expandedSubagentParentIDs: Set<UUID>,
         collapsedNestedChildParentIDs: Set<UUID>,
+        expandedStowedGroupKeys: Set<String>,
         selectedThreadID: UUID?
     ) -> [SidebarPrimaryRowItem] {
         let rowItems = rows.map { ProjectRowItem(project: store.projects[$0.index], row: $0) }
@@ -500,6 +590,50 @@ struct SidebarView: View {
             }
         }
 
+        func appendStowedGroup(
+            groupKey: String,
+            threads stowedThreads: [SidebarThreadSummary],
+            forkNodes stowedForkNodes: [SidebarForkTreeNode],
+            project: Project?,
+            depth: Int,
+            isWorktreeOwner: Bool,
+            continuingTrunkDepth: Int?
+        ) {
+            guard !stowedThreads.isEmpty else { return }
+            let isStowedExpanded = expandedStowedGroupKeys.contains(groupKey)
+            let stowedState: SidebarCollapsedSessionBadgeState = isStowedExpanded
+                ? .idle
+                : SidebarCollapsedSessionBadgeState.resolve(
+                    threads: stowedThreads,
+                    childThreadsByParent: childThreadsByParent
+                )
+            let hasSelectedInStowed = !isStowedExpanded && Self.threadGroupContainsSelected(
+                threads: stowedThreads,
+                childThreadsByParent: childThreadsByParent,
+                selectedThreadID: selectedThreadID
+            )
+            flat.append(.stowedGroupHeader(
+                groupKey: groupKey,
+                threadIDs: stowedThreads.map(\.id),
+                count: stowedThreads.count,
+                isExpanded: isStowedExpanded,
+                collapsedSessionState: stowedState,
+                hasSelectedThread: hasSelectedInStowed,
+                depth: depth,
+                isWorktreeOwner: isWorktreeOwner,
+                continuingTrunkDepth: continuingTrunkDepth
+            ))
+            if isStowedExpanded {
+                appendForkTreeGroup(
+                    stowedForkNodes,
+                    project: project,
+                    depth: depth,
+                    isWorktreeOwner: isWorktreeOwner,
+                    continuingTrunkDepth: continuingTrunkDepth
+                )
+            }
+        }
+
         for idx in 0..<count {
             let item = rowItems[idx]
             let (project, row) = (item.project, item.row)
@@ -561,6 +695,17 @@ struct SidebarView: View {
                     isWorktreeOwner: isWorktreeOwner,
                     continuingTrunkDepth: continuingTrunkOwnerDepth
                 )
+                if !AppEnvironment.isAppStore {
+                    appendStowedGroup(
+                        groupKey: Self.stowedGroupKey(forProjectID: project.id),
+                        threads: stowedByProject[project.id] ?? [],
+                        forkNodes: stowedForkNodesByProject[project.id] ?? [],
+                        project: project,
+                        depth: row.depth,
+                        isWorktreeOwner: isWorktreeOwner,
+                        continuingTrunkDepth: continuingTrunkOwnerDepth
+                    )
+                }
             }
         }
 
@@ -590,32 +735,76 @@ struct SidebarView: View {
                     isWorktreeOwner: false,
                     continuingTrunkDepth: nil
                 )
+                appendStowedGroup(
+                    groupKey: Self.unlinkedStowedGroupKey,
+                    threads: unlinkedStowedThreads,
+                    forkNodes: unlinkedStowedForkNodes,
+                    project: nil,
+                    depth: 0,
+                    isWorktreeOwner: false,
+                    continuingTrunkDepth: nil
+                )
             }
         }
 
         return flat
     }
 
+    private static func threadGroupContainsSelected(
+        threads: [SidebarThreadSummary],
+        childThreadsByParent: [UUID: [SidebarChildThreadItem]],
+        selectedThreadID: UUID?
+    ) -> Bool {
+        guard let selectedThreadID else { return false }
+        var visited = Set<UUID>()
+        func visitChildren(of parentID: UUID) -> Bool {
+            guard let children = childThreadsByParent[parentID] else { return false }
+            for child in children {
+                if child.threadID == selectedThreadID { return true }
+                if let cid = child.threadID, visited.insert(cid).inserted, visitChildren(of: cid) {
+                    return true
+                }
+            }
+            return false
+        }
+        for thread in threads {
+            if thread.id == selectedThreadID { return true }
+            if visited.insert(thread.id).inserted, visitChildren(of: thread.id) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func projects(
         rows: [ProjectTree.Row],
         activeByProject: [UUID: [SidebarThreadSummary]],
+        stowedByProject: [UUID: [SidebarThreadSummary]],
         forkNodesByProject: [UUID: [SidebarForkTreeNode]],
+        stowedForkNodesByProject: [UUID: [SidebarForkTreeNode]],
         draftsByProject: [UUID: [AgentDraftThread]],
         unlinkedActiveThreads: [SidebarThreadSummary],
+        unlinkedStowedThreads: [SidebarThreadSummary],
         unlinkedForkNodes: [SidebarForkTreeNode],
+        unlinkedStowedForkNodes: [SidebarForkTreeNode],
         unlinkedDrafts: [AgentDraftThread]
     ) -> some View {
         let flatItems = buildPrimaryFlatItems(
             rows: rows,
             activeByProject: activeByProject,
+            stowedByProject: stowedByProject,
             forkNodesByProject: forkNodesByProject,
+            stowedForkNodesByProject: stowedForkNodesByProject,
             draftsByProject: draftsByProject,
             unlinkedActiveThreads: unlinkedActiveThreads,
+            unlinkedStowedThreads: unlinkedStowedThreads,
             unlinkedForkNodes: unlinkedForkNodes,
+            unlinkedStowedForkNodes: unlinkedStowedForkNodes,
             unlinkedDrafts: unlinkedDrafts,
             childThreadsByParent: AppEnvironment.isAppStore ? [:] : store.agentWorkspace.sidebarChildThreadsByParentID,
             expandedSubagentParentIDs: AppEnvironment.isAppStore ? [] : store.agentWorkspace.expandedSidebarSubagentParentIDs,
             collapsedNestedChildParentIDs: AppEnvironment.isAppStore ? [] : store.agentWorkspace.collapsedNestedChildParentIDs,
+            expandedStowedGroupKeys: AppEnvironment.isAppStore ? [] : store.agentWorkspace.expandedSidebarStowedGroupKeys,
             selectedThreadID: store.agentWorkspace.activeDraftID == nil ? store.agentWorkspace.selectedThreadID : nil
         )
         return ScrollView {
@@ -725,6 +914,30 @@ struct SidebarView: View {
                                 && store.agentWorkspace.activeDraftID == nil
                         )
                         .frame(height: Self.childThreadRowHeight)
+
+                    case .stowedGroupHeader(
+                        let groupKey,
+                        let threadIDs,
+                        let count,
+                        let isExpanded,
+                        let collapsedSessionState,
+                        let hasSelectedThread,
+                        let depth,
+                        let isWorktreeOwner,
+                        let continuingTrunkDepth
+                    ):
+                        SidebarStowedGroupHeaderRow(
+                            groupKey: groupKey,
+                            threadIDs: threadIDs,
+                            count: count,
+                            isExpanded: isExpanded,
+                            collapsedSessionState: collapsedSessionState,
+                            hasSelectedThread: hasSelectedThread,
+                            depth: depth,
+                            isWorktreeOwner: isWorktreeOwner,
+                            continuingWorktreeTrunkOwnerDepth: continuingTrunkDepth
+                        )
+                        .frame(height: Self.threadRowHeight)
 
                     case .unlinkedHeader(let count, let collapsedSessionState):
                         unlinkedGroupHeader(count: count, collapsedSessionState: collapsedSessionState)
@@ -2610,6 +2823,12 @@ private struct SidebarActiveThreadRow: View {
         if thread.isRunning, let hint = thread.runStatusHint, !hint.isEmpty {
             lines.append(hint)
         }
+        if thread.isMuted {
+            lines.append(L("Do Not Disturb enabled (errors & confirmations still alert)", "已开启免打扰（报错与需要确认时仍会提醒）"))
+        }
+        if thread.dailyResetKeepFirstTurnEnabled {
+            lines.append(L("Daily 00:00 reset enabled (keeps first turn)", "已开启每日 00:00 重置（仅保留首轮）"))
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -2741,6 +2960,24 @@ private struct SidebarActiveThreadRow: View {
                 .contentShape(Rectangle())
                 .onTapGesture { openThread() }
                 .layoutPriority(1)
+
+                if current.isMuted {
+                    Image(systemName: "bell.slash.fill")
+                        .font(.ui(size: 8.5, weight: .medium))
+                        .foregroundStyle(Color.difText3)
+                        .fixedSize()
+                        .layoutPriority(2)
+                        .help(L("Do Not Disturb On — completion alerts muted; errors & confirmations still alert", "已开启免打扰 — 关闭完成提醒，报错与需要确认时仍会提醒"))
+                }
+
+                if current.dailyResetKeepFirstTurnEnabled {
+                    Image(systemName: "clock.arrow.2.circlepath")
+                        .font(.ui(size: 8.5, weight: .medium))
+                        .foregroundStyle(Color.difText3)
+                        .fixedSize()
+                        .layoutPriority(2)
+                        .help(L("Daily 00:00 reset enabled (keeps first turn)", "已开启每日 00:00 重置（仅保留首轮）"))
+                }
 
                 if current.isShared {
                     SidebarSharedSessionBadge(
@@ -2887,7 +3124,7 @@ private struct SidebarActiveThreadRow: View {
     private func subagentCountPill(current: SidebarThreadSummary) -> some View {
         let liveCount = current.activeSubagentCount
         let hasUnreadChild = !isSubagentExpanded
-            && (store.agentWorkspace.sidebarChildThreadsByParentID[current.id]?.contains(where: { !$0.isActive && $0.hasUnread }) == true)
+            && (store.agentWorkspace.sidebarChildThreadsByParentID[current.id]?.contains(where: { !$0.isActive && $0.showsUnreadIndicator }) == true)
         let tint: Color = liveCount > 0 ? .indigo : ((isSubagentExpanded || hasUnreadChild) ? .difAccent : .difText3)
         return Button {
             withAnimation(.snappy(duration: 0.18)) {
@@ -2952,6 +3189,24 @@ private struct SidebarActiveThreadRow: View {
         menu.addItem(SidebarMenuBuilder.item(thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话")) {
             store.agentWorkspace.onPinThread?(thread.id, !thread.isPinned)
         })
+        menu.addItem(SidebarMenuBuilder.item(thread.isStowed ? L("Unstow Thread", "取消收起") : L("Stow Thread", "收起会话")) {
+            store.agentWorkspace.onStowThread?(thread.id, !thread.isStowed)
+        })
+        menu.addItem(SidebarMenuBuilder.item(thread.isMuted ? L("Disable Do Not Disturb", "关闭免打扰") : L("Enable Do Not Disturb", "开启免打扰")) {
+            store.agentWorkspace.onMuteThread?(thread.id, !thread.isMuted)
+        })
+        menu.addItem(SidebarMenuBuilder.item(
+            thread.dailyResetKeepFirstTurnEnabled
+                ? L("Disable Daily 00:00 Reset (Keep 1st Turn)", "关闭每日 00:00 重置（仅保留首轮）")
+                : L("Enable Daily 00:00 Reset (Keep 1st Turn)", "开启每日 00:00 重置（仅保留首轮）")
+        ) {
+            store.agentWorkspace.onSetThreadDailyResetKeepFirstTurn?(thread.id, !thread.dailyResetKeepFirstTurnEnabled)
+        })
+        if current.persistedTurnCount > 1 {
+            menu.addItem(SidebarMenuBuilder.item(L("Reset to First Turn Now…", "立即重置为仅保留首轮…")) {
+                store.agentWorkspace.onResetThreadToFirstTurn?(thread.id)
+            })
+        }
         if AgentWorkspaceViewModel.supportsForking(origin: current.origin),
            store.agentWorkspace.onForkThread != nil {
             menu.addItem(SidebarMenuBuilder.item(L("Fork Thread", "分叉会话")) {
@@ -2994,7 +3249,7 @@ private struct SidebarActiveThreadRow: View {
         if current.isRunning { return .running }
         if hasUnsentDraft { return .unsentDraft }
         if isWaiting { return .waiting }
-        if current.hasUnread { return .unread }
+        if current.showsUnreadIndicator { return .unread }
         if current.isPinned { return .pinned }
         if current.origin == .review { return .review }
         if current.origin == .grouping { return .grouping }
@@ -3324,7 +3579,7 @@ private struct SidebarSubagentChildRow: View {
                     size: 11
                 )
             }
-        } else if child.hasUnread {
+        } else if child.showsUnreadIndicator {
             Circle()
                 .fill(Color.difAccent)
                 .frame(width: 6, height: 6)
@@ -4652,6 +4907,124 @@ struct WelcomeView: View {
     }
 }
 
+private struct SidebarStowedGroupHeaderRow: View {
+    let groupKey: String
+    let threadIDs: [UUID]
+    let count: Int
+    let isExpanded: Bool
+    let collapsedSessionState: SidebarCollapsedSessionBadgeState
+    let hasSelectedThread: Bool
+    let depth: Int
+    let isWorktreeOwner: Bool
+    let continuingWorktreeTrunkOwnerDepth: Int?
+
+    @Environment(AppStore.self) private var store
+    @Environment(\.almaScrollInteractionGate) private var scrollGate
+    @State private var hovering = false
+
+    var body: some View {
+        let indent = SidebarTreeGeometry.sessionIndent(
+            ownerDepth: depth,
+            isWorktreeOwner: isWorktreeOwner,
+            forkDepth: 0
+        )
+
+        ZStack(alignment: .leading) {
+            if let trunkDepth = continuingWorktreeTrunkOwnerDepth {
+                SidebarWorktreeTrunkPassThroughLine(
+                    ownerDepth: trunkDepth,
+                    halfGap: SidebarView.rowSpacing * 0.5
+                )
+            }
+
+            HStack(spacing: 5.5) {
+                Image(systemName: "chevron.right")
+                    .font(.ui(size: 8, weight: .bold))
+                    .foregroundStyle(Color.difText3)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .animation(.snappy(duration: 0.16), value: isExpanded)
+                    .frame(width: UI.s(10))
+
+                Image(systemName: "tray")
+                    .font(.ui(size: 9.5, weight: .medium))
+                    .foregroundStyle(hasSelectedThread ? Color.difAccent : Color.difText3)
+                    .frame(width: UI.s(12))
+
+                Text(L("Stowed (\(count))", "已收起 \(count) 个会话"))
+                    .font(.ui(size: 11, weight: hasSelectedThread ? .semibold : .medium))
+                    .foregroundStyle(hasSelectedThread ? Color.difText : Color.difText3)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                if !isExpanded && collapsedSessionState != .idle {
+                    SidebarCollapsedSessionBadgeView(
+                        count: count,
+                        state: collapsedSessionState,
+                        isSelected: hasSelectedThread
+                    )
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        hasSelectedThread
+                            ? Color.difAccent.opacity(hovering ? 0.16 : 0.11)
+                            : (hovering ? Color.difText.opacity(0.06) : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        hasSelectedThread ? Color.difAccent.opacity(0.24) : Color.clear,
+                        lineWidth: 0.6
+                    )
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.snappy(duration: 0.18)) {
+                    store.agentWorkspace.toggleSidebarStowedGroup(groupKey)
+                }
+            }
+            .padding(.leading, indent)
+        }
+        .sidebarRowHover(key: "stowed:\(groupKey)", scrollGate: scrollGate) { isHovering in
+            if hovering != isHovering { hovering = isHovering }
+        }
+        .help(
+            isExpanded
+                ? L("Collapse stowed sessions", "折叠已收起的会话")
+                : L("Expand \(count) stowed session(s)", "展开 \(count) 个已收起的会话")
+        )
+        .onDemandContextMenu {
+            let menu = NSMenu()
+            menu.addItem(SidebarMenuBuilder.item(
+                isExpanded ? L("Collapse Stowed", "折叠已收起分组") : L("Expand Stowed", "展开已收起分组")
+            ) {
+                withAnimation(.snappy(duration: 0.18)) {
+                    store.agentWorkspace.toggleSidebarStowedGroup(groupKey)
+                }
+            })
+            if !threadIDs.isEmpty {
+                menu.addItem(.separator())
+                menu.addItem(SidebarMenuBuilder.item(
+                    L("Unstow All (\(threadIDs.count))", "全部取消收起（\(threadIDs.count)）")
+                ) {
+                    store.agentWorkspace.expandedSidebarStowedGroupKeys.remove(groupKey)
+                    for id in threadIDs {
+                        store.agentWorkspace.onStowThread?(id, false)
+                    }
+                })
+            }
+            return menu
+        }
+    }
+}
+
 /// Aggregated status shown on a collapsed project's session count badge.
 /// Priority: pending question > pending approval > unread failed > running (by stall severity) > unread > idle.
 enum SidebarCollapsedSessionBadgeState: Equatable, Sendable {
@@ -4713,7 +5086,7 @@ enum SidebarCollapsedSessionBadgeState: Equatable, Sendable {
                     let childIsFailed = child.status == .failed || childSummary?.latestTurnStatus?.isFailed == true
                     if childIsFailed && child.hasUnread {
                         hasUnreadFailed = true
-                    } else if child.hasUnread {
+                    } else if child.showsUnreadIndicator {
                         hasUnread = true
                     }
                 }
@@ -4735,7 +5108,7 @@ enum SidebarCollapsedSessionBadgeState: Equatable, Sendable {
                 considerRunning(phase: thread.dotIndicatorPhase, stallLevel: thread.runStallLevel)
             } else if thread.latestTurnStatus?.isFailed == true && thread.hasUnread {
                 hasUnreadFailed = true
-            } else if thread.hasUnread {
+            } else if thread.showsUnreadIndicator {
                 hasUnread = true
             }
 

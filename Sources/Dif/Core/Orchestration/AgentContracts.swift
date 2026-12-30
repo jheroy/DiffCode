@@ -3177,6 +3177,10 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
               l.isPinned == r.isPinned,
               l.pinnedAt == r.pinnedAt,
               l.isArchived == r.isArchived,
+              l.isStowed == r.isStowed,
+              l.isMuted == r.isMuted,
+              l.dailyResetKeepFirstTurnEnabled == r.dailyResetKeepFirstTurnEnabled,
+              l.lastDailyResetDateKey == r.lastDailyResetDateKey,
               l.hasCustomTitle == r.hasCustomTitle,
               l.titleNeedsRefinement == r.titleNeedsRefinement,
               l.origin == r.origin,
@@ -3326,6 +3330,14 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable, 
     /// (earliest pinned first), unaffected by subsequent message/activity updates.
     var pinnedAt: Date? = nil
     var isArchived: Bool = false
+    /// Whether this active thread is manually stowed into the collapsed sidebar group row.
+    var isStowed: Bool = false
+    /// Whether normal completion alerts/unread indicators are muted while errors and user-input prompts still alert.
+    var isMuted: Bool = false
+    /// Whether this thread automatically resets daily (00:00 local time) to keep only its first turn.
+    var dailyResetKeepFirstTurnEnabled: Bool = false
+    /// Local calendar date key (`yyyy-MM-dd`) recording the most recent automatic reset or opt-in baseline day.
+    var lastDailyResetDateKey: String? = nil
     var hasUnread: Bool = false
     var isRunning: Bool = false
     var latestTurnStatus: AgentTurnStatus? = nil
@@ -3385,6 +3397,12 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable, 
     var indexedActiveSubagentCount: Int? = nil
 
     var isChildThread: Bool { origin.isChildThread }
+
+    /// Whether this thread should show an unread indicator dot in UI lists and collapsed badges.
+    /// Muted threads suppress normal completion unread dots while preserving unread error indicators.
+    var showsUnreadIndicator: Bool {
+        hasUnread && (!isMuted || (latestTurnStatus ?? turns.last?.status)?.isFailed == true)
+    }
 
     /// Non-nil when this `.review` thread is linked to a specific source agent session
     /// (triggered manually from the session page or automatically via auto-review on finish).
@@ -3875,6 +3893,10 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable, 
         case isPinned
         case pinnedAt
         case isArchived
+        case isStowed
+        case isMuted
+        case dailyResetKeepFirstTurnEnabled
+        case lastDailyResetDateKey
         case hasUnread
         case isRunning
         case latestTurnStatus
@@ -4282,6 +4304,10 @@ extension AgentThreadRecord {
         isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         pinnedAt = try container.decodeIfPresent(Date.self, forKey: .pinnedAt)
         isArchived = try container.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
+        isStowed = try container.decodeIfPresent(Bool.self, forKey: .isStowed) ?? false
+        isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        dailyResetKeepFirstTurnEnabled = try container.decodeIfPresent(Bool.self, forKey: .dailyResetKeepFirstTurnEnabled) ?? false
+        lastDailyResetDateKey = try container.decodeIfPresent(String.self, forKey: .lastDailyResetDateKey)
         hasUnread = try container.decodeIfPresent(Bool.self, forKey: .hasUnread) ?? false
         isRunning = try container.decodeIfPresent(Bool.self, forKey: .isRunning) ?? false
         latestTurnStatus = try container.decodeIfPresent(AgentTurnStatus.self, forKey: .latestTurnStatus)
@@ -4448,6 +4474,10 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
     case forkThread(sourceThreadID: UUID, upToTurnID: UUID?, newWorktreePath: String?)
     case archiveThread(threadID: UUID, archived: Bool)
     case pinThread(threadID: UUID, pinned: Bool)
+    case stowThread(threadID: UUID, stowed: Bool)
+    case muteThread(threadID: UUID, muted: Bool)
+    case setThreadDailyResetKeepFirstTurn(threadID: UUID, enabled: Bool)
+    case resetThreadToFirstTurn(threadID: UUID, recordDailyResetDateKey: String?)
     case renameThread(threadID: UUID, title: String, isManual: Bool)
     case deleteThread(threadID: UUID)
     case settleThread(threadID: UUID)
@@ -5175,4 +5205,59 @@ struct CheckpointSnapshot: Identifiable, Codable, Equatable, Hashable, Sendable 
     var untrackedPatchPath: String? = nil
     var modifiedFileCount: Int = 0
     var createdAt: Date = Date()
+}
+
+/// Evaluates whether a thread configured for daily midnight reset (keeping only its first turn)
+/// should reset now, defer while busy, mark today already clean, or remain idle.
+enum ThreadDailyResetPolicy {
+    enum Decision: Equatable, Sendable {
+        case notDue
+        case deferredWhileBusy
+        case markAlreadyClean(todayKey: String)
+        case resetToFirstTurn(todayKey: String)
+    }
+
+    /// Formats `date` into a sortable local calendar key (`"yyyy-MM-dd"`).
+    static func localDateKey(for date: Date, timeZone: TimeZone = .current) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let year = comps.year ?? 1970
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        return String(format: "%04d-%02d-%02d", year, month, day)
+    }
+
+    /// Determines the daily-reset action for a thread at `now` in `timeZone`.
+    ///
+    /// Rules:
+    /// - Triggers once per local calendar day after midnight (`00:00`), including catch-up after sleep/restart.
+    /// - When the thread is currently running or has queued messages, returns `.deferredWhileBusy` so it resets
+    ///   right after becoming idle without interrupting active work.
+    /// - When the thread has 0 or 1 turn, marks today's date key clean without rewriting conversation turns.
+    static func evaluate(
+        enabled: Bool,
+        lastResetDateKey: String?,
+        isArchived: Bool,
+        isSettled: Bool = false,
+        isBusy: Bool,
+        turnCount: Int,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> Decision {
+        guard enabled, !isArchived, !isSettled else { return .notDue }
+        let todayKey = localDateKey(for: now, timeZone: timeZone)
+        if let lastKey = lastResetDateKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !lastKey.isEmpty,
+           lastKey >= todayKey {
+            return .notDue
+        }
+        if isBusy {
+            return .deferredWhileBusy
+        }
+        if turnCount <= 1 {
+            return .markAlreadyClean(todayKey: todayKey)
+        }
+        return .resetToFirstTurn(todayKey: todayKey)
+    }
 }
