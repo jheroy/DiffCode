@@ -80,6 +80,7 @@ struct AgentSessionShareToolbarButton: View {
                 thread: thread,
                 isPresented: $showPopover
             )
+            .nativePopoverContent()
         }
         .onAppear {
             consumeRequestedSharePopoverIfNeeded()
@@ -88,6 +89,9 @@ struct AgentSessionShareToolbarButton: View {
             consumeRequestedSharePopoverIfNeeded()
         }
         .onChange(of: thread.id) { _, _ in
+            if showPopover && viewModel.requestedSharePopoverThreadID != thread.id {
+                showPopover = false
+            }
             consumeRequestedSharePopoverIfNeeded()
         }
     }

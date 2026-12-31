@@ -3366,6 +3366,21 @@ extension View {
         return self.liquidGlassControl(role, in: Capsule(), isVisible: isSelected)
     }
 
+    /// Isolates SwiftUI `.popover` contents from nested Liquid Glass controls: native macOS popovers
+    /// already render on a Liquid Glass surface, so nested `.glassEffect(.regular.interactive())` is
+    /// disabled inside popovers to prevent `FlexCoreInteractionModifier` layout/presentation lockups.
+    @ViewBuilder
+    func nativePopoverContent(clearBackground: Bool = false) -> some View {
+        if clearBackground, #available(macOS 15.0, *) {
+            self
+                .environment(\.panelLiquidGlassEnabled, false)
+                .presentationBackground(.clear)
+        } else {
+            self
+                .environment(\.panelLiquidGlassEnabled, false)
+        }
+    }
+
     /// Attaches a floating Liquid Glass hover tooltip across SwiftUI buttons, `Menu` controls,
     /// chips, and Liquid Glass surfaces where native SwiftUI `.help` is suppressed.
     @ViewBuilder
@@ -3448,6 +3463,7 @@ private struct DelayedHoverTooltipModifier: ViewModifier {
                               let view = box.view,
                               let window = view.window,
                               window.isVisible,
+                              !DelayedHoverTooltipPresenter.shared.hasActiveTransientPopup(for: window),
                               !view.isHiddenOrHasHiddenAncestor,
                               !view.visibleRect.isEmpty else { return }
                         let rectInWindow = view.convert(view.bounds, to: nil)
@@ -3556,7 +3572,41 @@ final class DelayedHoverTooltipPresenter {
     private var notificationObservers: [NSObjectProtocol] = []
     private var interactionMonitor: Any?
 
+    /// Filters out transparent, zero-sized, or click-through helper windows so only genuine
+    /// interactive popovers/menus suppress floating hover tooltips.
+    static func isBlockingTransientWindow(_ window: NSWindow, ignoring tooltipPanel: NSPanel?) -> Bool {
+        guard window !== tooltipPanel,
+              window.isVisible,
+              window.alphaValue > 0.01,
+              !window.frame.isEmpty,
+              !window.ignoresMouseEvents else {
+            return false
+        }
+        return true
+    }
+
+    /// Returns `true` when `parentWindow` currently owns a visible sheet, popover, or menu popup window,
+    /// preventing floating hover tooltips from ordering front over active transient UI.
+    func hasActiveTransientPopup(for parentWindow: NSWindow) -> Bool {
+        if parentWindow.attachedSheet != nil {
+            return true
+        }
+        if let children = parentWindow.childWindows,
+           children.contains(where: { Self.isBlockingTransientWindow($0, ignoring: panel) }) {
+            return true
+        }
+        return NSApp.windows.contains { win in
+            win !== parentWindow
+                && win.level.rawValue >= NSWindow.Level.popUpMenu.rawValue
+                && Self.isBlockingTransientWindow(win, ignoring: panel)
+        }
+    }
+
     func show(text: String, anchorScreenRect: NSRect, ownerID: UUID, parentWindow: NSWindow) {
+        guard !hasActiveTransientPopup(for: parentWindow) else {
+            hide(ownerID: ownerID)
+            return
+        }
         currentOwnerID = ownerID
         installDismissObservers(for: parentWindow)
 

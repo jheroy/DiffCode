@@ -885,11 +885,34 @@ struct AlmaParticleOrbView: View {
         self.tint = tint
     }
 
+    private static func resolvedStaticColor(_ baseColor: Color, colorScheme: ColorScheme) -> Color {
+        let appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+        var srgbColor: NSColor?
+        let resolve = {
+            srgbColor = NSColor(baseColor).usingColorSpace(.sRGB)
+        }
+        if let appearance {
+            appearance.performAsCurrentDrawingAppearance(resolve)
+        } else {
+            resolve()
+        }
+        guard let c = srgbColor else { return baseColor }
+        return Color(
+            .sRGB,
+            red: Double(c.redComponent),
+            green: Double(c.greenComponent),
+            blue: Double(c.blueComponent),
+            opacity: Double(c.alphaComponent)
+        )
+    }
+
     var body: some View {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || isSnapshotRender
         let paused = reduceMotion || animationsPaused || !isHostVisible
         let resolvedSize = max(12, size)
-        let baseColor = tint ?? Color.difText
+        // Resolve the dynamic NSColor once per SwiftUI render instead of 30-60x per Canvas frame
+        // without subscribing to all EnvironmentValues via `@Environment(\.self)`.
+        let staticBaseColor = Self.resolvedStaticColor(tint ?? Color.difText, colorScheme: colorScheme)
 
         TimelineView(.animation(minimumInterval: 1.0 / 25.0, paused: paused)) { context in
             let now = paused ? 0.6 : context.date.timeIntervalSinceReferenceDate
@@ -914,7 +937,7 @@ struct AlmaParticleOrbView: View {
                     path.addLine(to: CGPoint(x: seg.x2, y: seg.y2))
                     ctx.stroke(
                         path,
-                        with: .color(baseColor.opacity(opacity)),
+                        with: .color(staticBaseColor.opacity(opacity)),
                         lineWidth: seg.width
                     )
                 }
@@ -930,7 +953,7 @@ struct AlmaParticleOrbView: View {
                     let rect = CGRect(x: dot.x - r, y: dot.y - r, width: r * 2.0, height: r * 2.0)
                     ctx.fill(
                         Path(ellipseIn: rect),
-                        with: .color(baseColor.opacity(max(0.04, contrastOpacity)))
+                        with: .color(staticBaseColor.opacity(max(0.04, contrastOpacity)))
                     )
                 }
             }

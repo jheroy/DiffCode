@@ -70,6 +70,7 @@ struct FileFilterPickerButton: View {
                     }
                 }
             )
+            .nativePopoverContent()
         }
         .sheet(isPresented: $showManagerSheet) {
             FileFilterListsManagerSheet(settings: store.settings, isPresented: $showManagerSheet)

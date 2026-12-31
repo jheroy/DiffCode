@@ -2615,13 +2615,18 @@ extension AppStore {
             }
             let turnDeltas = batch[cursor..<end].map(\.delta)
             agentWorkspace.recordRunDeltas(turnDeltas, threadID: threadID, turnID: turnID, at: now)
-            if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
-               let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) {
-                var turn = agentWorkspace.threads[idx].turns[tIdx]
-                for delta in turnDeltas {
-                    Self.applyDelta(delta, to: &turn)
+            let hasMutatingDelta = turnDeltas.contains(where: Self.deltaMutatesTurnRecord)
+            if hasMutatingDelta {
+                let mayAffectSidebar = turnDeltas.contains(where: Self.deltaMayAffectSidebarMetadata)
+                agentWorkspace.applyStreamingTurnDeltas(
+                    threadID: threadID,
+                    turnID: turnID,
+                    mayAffectSidebarMetadata: mayAffectSidebar
+                ) { turn in
+                    for delta in turnDeltas {
+                        Self.applyDelta(delta, to: &turn)
+                    }
                 }
-                agentWorkspace.threads[idx].turns[tIdx] = turn
             }
             cursor = end
         }
@@ -3116,7 +3121,7 @@ extension AppStore {
     }
 
     private func applyDeltaToViewModel(_ delta: ProviderStreamDelta, threadID: UUID, turnID: UUID) {
-        guard let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) else {
+        guard let idx = agentWorkspace.threadIndex(forID: threadID) else {
             return
         }
         if case .swarmBoardUpdated(let boardState) = delta {
@@ -3124,10 +3129,10 @@ extension AppStore {
             agentWorkspace.threads[idx].updatedAt = Date()
             return
         }
-        guard let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) else {
-            return
-        }
         if case .slashCommandsUpdated(let commands) = delta, !commands.isEmpty {
+            guard let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) else {
+                return
+            }
             let thread = agentWorkspace.threads[idx]
             let selection = thread.turns[tIdx].modelSelection ?? thread.modelSelection
             let providerKind = selection.provider
@@ -3149,18 +3154,42 @@ extension AppStore {
                     cwd: threadCwdURL
                 )
             }
+            return
         }
-        Self.applyDelta(delta, to: &agentWorkspace.threads[idx].turns[tIdx])
+        guard Self.deltaMutatesTurnRecord(delta) else {
+            return
+        }
+        agentWorkspace.applyStreamingTurnDeltas(
+            threadID: threadID,
+            turnID: turnID,
+            mayAffectSidebarMetadata: Self.deltaMayAffectSidebarMetadata(delta)
+        ) { turn in
+            Self.applyDelta(delta, to: &turn)
+        }
     }
 
-    nonisolated static func applyDelta(_ delta: ProviderStreamDelta, to turn: inout AgentTurnRecord) {
+    nonisolated static func deltaMutatesTurnRecord(_ delta: ProviderStreamDelta) -> Bool {
         switch delta {
         case .sessionStarted, .turnCursor, .permissionRequested, .userInputRequested,
              .turnCompleted, .slashCommandsUpdated, .swarmBoardUpdated, .subagentUpdated, .subagentChildEvent:
-            return
+            return false
         default:
-            _ = turn.apply(delta: delta)
+            return true
         }
+    }
+
+    nonisolated static func deltaMayAffectSidebarMetadata(_ delta: ProviderStreamDelta) -> Bool {
+        switch delta {
+        case .toolCallStarted, .toolCallUpdated, .turnFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    nonisolated static func applyDelta(_ delta: ProviderStreamDelta, to turn: inout AgentTurnRecord) {
+        guard deltaMutatesTurnRecord(delta) else { return }
+        _ = turn.apply(delta: delta)
     }
 
     private func syncActiveRunDeviceState(coordinator: AgentServicesCoordinator) {

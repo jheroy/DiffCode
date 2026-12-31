@@ -4513,7 +4513,7 @@ struct AlmaShimmerText: View {
             .foregroundStyle(baseColor)
             .overlay {
                 if shouldAnimate {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
                         let raw = context.date.timeIntervalSinceReferenceDate
                             .truncatingRemainder(dividingBy: Self.cycleDuration) / Self.cycleDuration
                         let progress = CGFloat(raw < 0 ? raw + 1.0 : raw)

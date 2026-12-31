@@ -4738,8 +4738,7 @@ private struct OnDemandContextMenuModifier: ViewModifier {
                 guard let event = NSApp.currentEvent else { return nil }
                 let wantsMenu = event.type == .rightMouseDown
                     || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
-                guard wantsMenu else { return nil }
-                return bounds.contains(point) ? self : nil
+                return wantsMenu ? super.hitTest(point) : nil
             }
 
             override func menu(for event: NSEvent) -> NSMenu? {

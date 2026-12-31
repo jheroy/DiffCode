@@ -729,12 +729,22 @@ final class AgentWorkspaceViewModel {
     // Thread & conversation state
     var threads: [AgentThreadRecord] = [] {
         didSet {
+            if isApplyingStreamingTurnDelta {
+                return
+            }
+            rebuildThreadIndex()
+            refreshGroupingThreads()
             pruneCachesForRemovedThreads()
             syncRunLivenessWatchdog()
             refreshSidebarSummaries()
             refreshSidebarUnsentDraftIDs()
         }
     }
+    @ObservationIgnored private var threadIndexByID: [UUID: Int] = [:]
+    @ObservationIgnored private var isApplyingStreamingTurnDelta: Bool = false
+    /// Cached `.grouping` threads so `ProjectPanel` / `CommitDetail` never scan all threads
+    /// or subscribe to 30Hz chat streaming deltas.
+    private(set) var groupingThreads: [AgentThreadRecord] = []
     /// Live per-thread liveness snapshots (streamed output length, last activity time, canceling timestamp).
     /// Marked `@ObservationIgnored` so background 30Hz streaming deltas never trigger foreground SwiftUI invalidation;
     /// foreground timeline updates only when `activeSelectedThreadLivenessTick` bumps for the selected thread.
@@ -904,8 +914,85 @@ final class AgentWorkspaceViewModel {
     @ObservationIgnored private var pendingGitHeadPaths: Set<String> = []
     @ObservationIgnored private var gitHeadFetchTasks: [String: Task<Void, Never>] = [:]
 
+    private func rebuildThreadIndex() {
+        var next: [UUID: Int] = [:]
+        next.reserveCapacity(threads.count)
+        for idx in threads.indices {
+            next[threads[idx].id] = idx
+        }
+        threadIndexByID = next
+    }
+
+    private func refreshGroupingThreads() {
+        let next = threads.filter { $0.origin == .grouping }
+        if groupingThreads != next {
+            groupingThreads = next
+        }
+    }
+
+    func threadIndex(forID id: UUID) -> Int? {
+        if let idx = threadIndexByID[id], idx < threads.count, threads[idx].id == id {
+            return idx
+        }
+        rebuildThreadIndex()
+        return threadIndexByID[id]
+    }
+
     func thread(forID id: UUID) -> AgentThreadRecord? {
-        threads.first(where: { $0.id == id })
+        guard let idx = threadIndex(forID: id) else { return nil }
+        return threads[idx]
+    }
+
+    /// Mutates a single active turn in-place during 30Hz streaming deltas without triggering
+    /// full-array sidebar summary rebuilds, cache pruning, or watchdog scans across all threads.
+    /// When `mayAffectSidebarMetadata` is true (e.g. tool call or failure deltas), sidebar summaries
+    /// are refreshed only if the mutated thread's sidebar-visible status or subagent summary changed.
+    @discardableResult
+    func applyStreamingTurnDeltas(
+        threadID: UUID,
+        turnID: UUID,
+        mayAffectSidebarMetadata: Bool = false,
+        _ mutate: (inout AgentTurnRecord) -> Void
+    ) -> Bool {
+        guard let idx = threadIndex(forID: threadID),
+              let tIdx = threads[idx].turns.firstIndex(where: { $0.id == turnID }) else {
+            return false
+        }
+        let wasGrouping = threads[idx].origin == .grouping
+        let wasRunning = threads[idx].isRunning
+        let prevTurnStatus = mayAffectSidebarMetadata ? threads[idx].turns[tIdx].status : nil
+        let prevSubagentCounts = mayAffectSidebarMetadata ? threads[idx].subagentCounts : nil
+        let prevDotPhase = (mayAffectSidebarMetadata && wasRunning)
+            ? AlmaDotIndicatorPhase.resolve(for: threads[idx])
+            : nil
+
+        do {
+            isApplyingStreamingTurnDelta = true
+            defer { isApplyingStreamingTurnDelta = false }
+            var turn = threads[idx].turns[tIdx]
+            mutate(&turn)
+            threads[idx].turns[tIdx] = turn
+        }
+
+        if wasGrouping {
+            if let gIdx = groupingThreads.firstIndex(where: { $0.id == threadID }) {
+                groupingThreads[gIdx] = threads[idx]
+            } else {
+                refreshGroupingThreads()
+            }
+        }
+        if mayAffectSidebarMetadata {
+            let nextTurnStatus = threads[idx].turns[tIdx].status
+            let nextSubagentCounts = threads[idx].subagentCounts
+            let nextDotPhase = wasRunning ? AlmaDotIndicatorPhase.resolve(for: threads[idx]) : nil
+            if nextTurnStatus != prevTurnStatus
+                || nextSubagentCounts.total != prevSubagentCounts?.total
+                || nextSubagentCounts.active != prevSubagentCounts?.active
+                || nextDotPhase != prevDotPhase {
+                refreshSidebarSummaries()
+            }
+        }
+        return true
     }
 
     /// Requests on-demand hydration of `threadID` (and optionally its parent thread) when only a lightweight index stub is in memory.
@@ -1254,6 +1341,7 @@ final class AgentWorkspaceViewModel {
             return items
         }
 
+        let summaryNow = Date()
         func buildSummary(for parent: AgentThreadRecord) -> SidebarThreadSummary {
             let childRecords = rawChildRecordsByParent[parent.id] ?? []
             var visited: Set<UUID> = []
@@ -1269,45 +1357,52 @@ final class AgentWorkspaceViewModel {
                 let counts = parent.subagentCounts
                 let archivedNative = archivedNativeChildCountByParent[parent.id] ?? 0
                 let archivedActiveNative = archivedActiveNativeChildCountByParent[parent.id] ?? 0
-                let nativeThreads = childRecords.filter { $0.origin == .subagent }
-                let reviewThreads = childRecords.filter { $0.reviewSourceThreadID != nil }
-                let cliThreads = childRecords.filter { $0.origin != .subagent && $0.origin != .sideChat && $0.reviewSourceThreadID == nil }
-                let sideChatThreads = childRecords.filter { $0.origin == .sideChat }
-                let nativeActiveThreads = nativeThreads.reduce(0) {
-                    $0 + (SidebarThreadSummary.resolvedChildSubagentStatus(for: $1).isActive ? 1 : 0)
-                }
-                let reviewActiveThreads = reviewThreads.reduce(0) {
-                    $0 + (SidebarThreadSummary.resolvedChildSubagentStatus(for: $1).isActive ? 1 : 0)
-                }
-                let cliActiveThreads = cliThreads.reduce(0) {
-                    $0 + (SidebarThreadSummary.resolvedChildSubagentStatus(for: $1).isActive ? 1 : 0)
-                }
-                let sideChatActiveThreads = sideChatThreads.reduce(0) {
-                    $0 + (SidebarThreadSummary.resolvedChildSubagentStatus(for: $1).isActive ? 1 : 0)
+                var nativeCount = 0
+                var nativeActiveThreads = 0
+                var reviewCount = 0
+                var reviewActiveThreads = 0
+                var cliCount = 0
+                var cliActiveThreads = 0
+                var sideChatCount = 0
+                var sideChatActiveThreads = 0
+                for child in childRecords {
+                    let isActive = SidebarThreadSummary.resolvedChildSubagentStatus(for: child).isActive
+                    if child.origin == .subagent {
+                        nativeCount += 1
+                        if isActive { nativeActiveThreads += 1 }
+                    } else if child.reviewSourceThreadID != nil {
+                        reviewCount += 1
+                        if isActive { reviewActiveThreads += 1 }
+                    } else if child.origin == .sideChat {
+                        sideChatCount += 1
+                        if isActive { sideChatActiveThreads += 1 }
+                    } else {
+                        cliCount += 1
+                        if isActive { cliActiveThreads += 1 }
+                    }
                 }
                 let remainingIndexedNative = max(0, counts.total - archivedNative)
                 let remainingIndexedActiveNative = max(0, counts.active - archivedActiveNative)
-                let nativeTotal = max(remainingIndexedNative, nativeThreads.count)
+                let nativeTotal = max(remainingIndexedNative, nativeCount)
                 let nativeActive: Int
-                if nativeThreads.count >= remainingIndexedNative {
+                if nativeCount >= remainingIndexedNative {
                     nativeActive = min(nativeTotal, nativeActiveThreads)
                 } else {
                     nativeActive = min(nativeTotal, max(remainingIndexedActiveNative, nativeActiveThreads))
                 }
-                let nonSideTotal = nativeTotal + cliThreads.count
+                let nonSideTotal = nativeTotal + cliCount
                 livenessActiveSubagentCount = min(nonSideTotal, nativeActive + cliActiveThreads)
-                let total = nonSideTotal + sideChatThreads.count + reviewThreads.count
+                let total = nonSideTotal + sideChatCount + reviewCount
                 let active = min(total, livenessActiveSubagentCount + sideChatActiveThreads + reviewActiveThreads)
                 resolvedCounts = (total: total, active: active)
             }
-            let now = Date()
             let liveness = resolvedRunLiveness(for: parent, activeSubagentCount: livenessActiveSubagentCount)
-            let evaluation = liveness?.evaluate(at: now)
+            let evaluation = liveness?.evaluate(at: summaryNow)
             let stallLevel: AgentRunStallLevel = parent.isRunning ? (evaluation?.level ?? .healthy) : .healthy
             let statusHint: String? = parent.isRunning
                 ? Self.formatSidebarRunStatusHint(liveness: liveness, evaluation: evaluation)
                 : nil
-            let share = shareBadgeState(for: parent.id, at: now)
+            let share = shareBadgeState(for: parent.id, at: summaryNow)
             return SidebarThreadSummary(
                 from: parent,
                 overrideSubagentCounts: resolvedCounts,
@@ -1332,12 +1427,13 @@ final class AgentWorkspaceViewModel {
         if sidebarChildThreadsByParentID != nextChildrenByParent {
             sidebarChildThreadsByParentID = nextChildrenByParent
         }
-        reconcileSidebarSubagentExpansion()
+        reconcileSidebarSubagentExpansion(threadByID: threadByID)
     }
 
     private func visibleSidebarAncestorChain(
         for childThread: AgentThreadRecord,
-        in childrenByParent: [UUID: [SidebarChildThreadItem]]
+        in childrenByParent: [UUID: [SidebarChildThreadItem]],
+        threadByID: [UUID: AgentThreadRecord]? = nil
     ) -> [UUID] {
         guard !childThread.isArchived,
               let firstParentID = childThread.nestedParentThreadID,
@@ -1354,7 +1450,8 @@ final class AgentWorkspaceViewModel {
             }
             ancestors.append(parentID)
             currentChildID = parentID
-            if let parentThread = threads.first(where: { $0.id == parentID }), !parentThread.isArchived {
+            let parentThread = threadByID?[parentID] ?? thread(forID: parentID)
+            if let parentThread, !parentThread.isArchived {
                 cursorParentID = parentThread.nestedParentThreadID
             } else {
                 break
@@ -1370,18 +1467,18 @@ final class AgentWorkspaceViewModel {
             if manualSidebarSubagentExpansionOverrides[parentID] == false {
                 manualSidebarSubagentExpansionOverrides.removeValue(forKey: parentID)
             }
-            if let parentThread = threads.first(where: { $0.id == parentID }) {
+            if let parentThread = thread(forID: parentID) {
                 var cursorForkParent = parentThread.forkedFromThreadID
                 var visitedForkAncestors: Set<UUID> = [parentThread.id]
                 while let ancestorID = cursorForkParent, visitedForkAncestors.insert(ancestorID).inserted {
                     collapsedSidebarForkParentIDs.remove(ancestorID)
-                    cursorForkParent = threads.first(where: { $0.id == ancestorID })?.forkedFromThreadID
+                    cursorForkParent = thread(forID: ancestorID)?.forkedFromThreadID
                 }
             }
         }
     }
 
-    private func reconcileSidebarSubagentExpansion() {
+    private func reconcileSidebarSubagentExpansion(threadByID: [UUID: AgentThreadRecord]? = nil) {
         let childrenByParent = sidebarChildThreadsByParentID
         var topLevelSummaryByID: [UUID: SidebarThreadSummary] = [:]
         topLevelSummaryByID.reserveCapacity(sidebarActiveThreads.count)
@@ -1411,16 +1508,16 @@ final class AgentWorkspaceViewModel {
 
         var protectedAncestorIDs: Set<UUID> = []
         if let selectedID = selectedThreadID,
-           let selected = threads.first(where: { $0.id == selectedID }),
+           let selected = threadByID?[selectedID] ?? thread(forID: selectedID),
            selected.origin != .sideChat {
-            for ancestorID in visibleSidebarAncestorChain(for: selected, in: childrenByParent) {
+            for ancestorID in visibleSidebarAncestorChain(for: selected, in: childrenByParent, threadByID: threadByID) {
                 protectedAncestorIDs.insert(ancestorID)
             }
         }
         if !isSideChatMinimizedToOrb,
            let sideID = activeSideChatThreadID,
-           let sideThread = threads.first(where: { $0.id == sideID }) {
-            for ancestorID in visibleSidebarAncestorChain(for: sideThread, in: childrenByParent) {
+           let sideThread = threadByID?[sideID] ?? thread(forID: sideID) {
+            for ancestorID in visibleSidebarAncestorChain(for: sideThread, in: childrenByParent, threadByID: threadByID) {
                 protectedAncestorIDs.insert(ancestorID)
             }
         }
@@ -2762,7 +2859,7 @@ final class AgentWorkspaceViewModel {
         if activeDraftID != nil {
             return nil
         }
-        if let selectedThreadID, let match = threads.first(where: { $0.id == selectedThreadID }) {
+        if let selectedThreadID, let match = thread(forID: selectedThreadID) {
             return match
         }
         if hasClosedActiveSession {
@@ -4672,196 +4769,316 @@ struct AgentWorkspaceView: View {
 
     private var threadHeaderBar: some View {
         let changedFiles = viewModel.activeThreadAggregatedChangedFiles
-        return GlassGroup(spacing: 5) {
-            HStack(spacing: 5) {
-                AgentThreadSwitcherMenu(viewModel: viewModel, currentThread: thread)
-
-            if !changedFiles.isEmpty {
-                AgentChangedFilesPopoverButton(
-                    files: changedFiles,
-                    aiState: thread.map { viewModel.changedFilesAIState(for: $0.id) } ?? AgentChangedFilesAITaskState(),
-                    isThreadRunning: thread?.isRunning ?? false,
-                    isPresented: $showChangedFilesPopover,
-                    onOpenDiff: { file in
-                        let scope = TurnChangesScope(
-                            title: L("Session Changes", "会话变更"),
-                            files: changedFiles,
-                            repoRootPath: thread?.worktreePath ?? thread?.repoRootPath
-                        )
-                        viewModel.onOpenTurnChangedFileDiff?(file, scope)
-                    },
-                    onAICommit: thread.map { currentThread in
-                        { viewModel.onAICommitChangedFiles?(currentThread.id, changedFiles) }
-                    },
-                    onGenerateCommitMessage: thread.map { currentThread in
-                        { viewModel.onGenerateChangedFilesCommitMessage?(currentThread.id, changedFiles) }
-                    },
-                    onReview: thread.map { currentThread in
-                        { preset in viewModel.onReviewChangedFiles?(currentThread.id, changedFiles, preset) }
-                    },
-                    onManageReviewPrompts: {
-                        viewModel.onOpenSettingsTab?(SettingsTab.ai.rawValue)
-                    },
-                    onOpenReviewResult: thread.map { currentThread in
-                        { viewModel.onOpenChangedFilesReview?(currentThread.id) }
-                    },
-                    onOpenCommitMessageEditor: thread.map { currentThread in
-                        { viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: currentThread.id) }
-                    },
-                    onPopoverOpened: thread.map { currentThread in
-                        { viewModel.onChangedFilesPopoverOpened?(currentThread.id, changedFiles) }
-                    }
-                )
-            }
-
-            if let thread {
-                let aiState = viewModel.changedFilesAIState(for: thread.id)
-                if !aiState.isIdle {
-                    AgentChangedFilesAIStatusBadges(
-                        threadID: thread.id,
-                        state: aiState,
-                        onOpenReviewResult: {
-                            viewModel.onOpenChangedFilesReview?(thread.id)
-                        },
-                        onOpenCommitMessageEditor: {
-                            viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: thread.id)
-                        },
-                        onOpenRunningReview: {
-                            viewModel.onOpenChangedFilesReview?(thread.id)
-                        },
-                        onCancelCommitMessage: {
-                            viewModel.onCancelChangedFilesCommitMessage?(thread.id)
-                        },
-                        onCancelAICommit: {
-                            viewModel.onCancelChangedFilesAICommit?(thread.id)
-                        },
-                        onDismissReviewState: {
-                            viewModel.updateChangedFilesAIState(for: thread.id) { $0.review = .idle }
-                        },
-                        onDismissCommitMessageState: {
-                            viewModel.updateChangedFilesAIState(for: thread.id) { $0.commitMessage = .idle }
-                        },
-                        onDismissAICommitState: {
-                            viewModel.updateChangedFilesAIState(for: thread.id) { $0.aiCommit = .idle }
-                        }
-                    )
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            if let thread {
-                if !thread.isNestedChildThread {
-                    Button {
-                        viewModel.onPinThread?(thread.id, !thread.isPinned)
-                    } label: {
-                        Image(systemName: thread.isPinned ? "pin.fill" : "pin")
-                            .font(.ui(size: 10.5, weight: .medium))
-                            .foregroundStyle(thread.isPinned ? Color.difAccent : Color.difText2)
-                            .frame(width: UI.s(22), height: UI.s(22))
-                            .liquidGlassControl(thread.isPinned ? .accent : .neutral, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .difHelp(
-                        thread.isPinned
-                            ? L("Unpin Thread", "取消置顶")
-                            : L("Pin Thread", "置顶会话")
-                    )
-
-                    AgentThreadMuteAndDailyResetToolbarControls(viewModel: viewModel, thread: thread)
-                }
-
-                Button {
-                    viewModel.onSetThreadSettled?(thread.id, !thread.isSettled)
-                } label: {
-                    Image(systemName: thread.isSettled ? "checkmark.circle.fill" : "tray.and.arrow.down")
-                        .font(.ui(size: 11, weight: .medium))
-                        .foregroundStyle(thread.isSettled ? Color.difAdded : Color.difText2)
-                        .frame(width: UI.s(22), height: UI.s(22))
-                        .liquidGlassControl(thread.isSettled ? .accent : .neutral, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .difHelp(
-                    thread.isSettled
-                        ? L("Reopen Thread (Mark Active)", "重新标记为待处理")
-                        : L("Settle Thread (Done for Now)", "标记为已收尾")
-                )
-
-                if !AppEnvironment.isAppStore && thread.origin != .subagent && !thread.isArchived {
-                    AgentSessionShareToolbarButton(viewModel: viewModel, thread: thread, compact: true)
-                }
-
-                if viewModel.layoutMode != .rightPane,
-                   thread.hasPersistedTurns,
-                   AgentWorkspaceViewModel.supportsForking(origin: thread.origin),
-                   let onForkThread = viewModel.onForkThread {
-                    Button {
-                        onForkThread(thread.id)
-                    } label: {
-                        Image(systemName: "arrow.branch")
-                            .font(.ui(size: 11, weight: .medium))
-                            .foregroundStyle(Color.difText2)
-                            .frame(width: UI.s(22), height: UI.s(22))
-                            .liquidGlassControl(.neutral, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .difHelp(L("Fork Thread", "分叉会话"))
-                }
-
-                AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
-            }
-
-            Button {
-                viewModel.onCreateThread?(.chat)
-            } label: {
-                Image(systemName: "plus")
-                    .font(.ui(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.difText2)
-                    .frame(width: UI.s(22), height: UI.s(22))
-                    .liquidGlassControl(.neutral, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .difHelp(L("New Thread", "新建会话"))
-
-            AgentTimelineStyleSwitcher()
-
-            if viewModel.layoutMode != .rightPane {
-                AgentChatWidthSwitcher(
-                    currentMode: viewModel.chatWidthMode,
-                    onSelect: { mode in
-                        viewModel.chatWidthMode = mode
-                        viewModel.onChangeChatWidthMode?(mode)
-                    }
-                )
-            }
-
-            AgentLayoutModeSwitcher(
-                currentMode: viewModel.layoutMode,
-                onSelect: { mode in
-                    viewModel.layoutMode = mode
-                    viewModel.onChangeLayoutMode?(mode)
-                }
-            )
-
-            if let onClose = viewModel.onClosePanel {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.ui(size: 10, weight: .bold))
-                        .foregroundStyle(Color.difText2)
-                        .frame(width: UI.s(20), height: UI.s(20))
-                        .liquidGlassControl(.neutral, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .difHelp(L("Close Agent Pane", "关闭 Agent 面板"))
-            }
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
+        let aiState = thread.map { viewModel.changedFilesAIState(for: $0.id) } ?? AgentChangedFilesAITaskState()
+        let activeDraft = thread == nil ? viewModel.activeDraft : nil
+        let snapshot = AgentThreadHeaderSnapshot(
+            thread: thread,
+            layoutMode: viewModel.layoutMode,
+            chatWidthMode: viewModel.chatWidthMode,
+            hasClosePanel: viewModel.onClosePanel != nil,
+            hasForkHandler: viewModel.onForkThread != nil,
+            changedFiles: changedFiles,
+            changedFilesAIState: aiState,
+            showChangedFilesPopover: showChangedFilesPopover,
+            activeDraftID: thread == nil ? viewModel.activeDraftID : nil,
+            activeDraftHasUserContent: activeDraft?.hasUserContent == true,
+            activeDraftHeaderTitle: activeDraft?.headerPreviewTitle,
+            hasClosedActiveSession: thread == nil ? viewModel.hasClosedActiveSession : false
+        )
+        return AgentWorkspaceThreadHeaderBar(
+            viewModel: viewModel,
+            thread: thread,
+            snapshot: snapshot,
+            showChangedFilesPopover: $showChangedFilesPopover
+        )
+        .equatable()
     }
 
     private var activeContextPillLabel: String? {
         viewModel.branchLabel(forThread: thread)
+    }
+}
+
+/// Equatable snapshot of header-visible metadata so 30Hz streaming turn-body deltas never reconstruct
+/// `GlassEffectContainer`, toolbar popovers (Share / Changed Files), or toolbar `Menu` controls.
+struct AgentThreadHeaderSnapshot: Equatable {
+    let threadID: UUID?
+    let title: String
+    let origin: AgentThreadOrigin?
+    let isNestedChildThread: Bool
+    let isPinned: Bool
+    let isMuted: Bool
+    let isStowed: Bool
+    let dailyResetKeepFirstTurnEnabled: Bool
+    let persistedTurnCount: Int
+    let isSettled: Bool
+    let isArchived: Bool
+    let isRunning: Bool
+    let showsUnreadIndicator: Bool
+    let dotIndicatorPhase: AlmaDotIndicatorPhase?
+    let latestTurnStatus: AgentTurnStatus?
+    let pendingInputKind: AgentThreadPendingInputKind?
+    let hasPersistedTurns: Bool
+    let worktreePath: String?
+    let repoRootPath: String?
+    let layoutMode: AgentWorkspaceLayoutMode
+    let chatWidthMode: AgentChatWidthMode
+    let hasClosePanel: Bool
+    let hasForkHandler: Bool
+    let changedFiles: [TurnChangedFile]
+    let changedFilesAIState: AgentChangedFilesAITaskState
+    let showChangedFilesPopover: Bool
+    let activeDraftID: UUID?
+    let activeDraftHasUserContent: Bool
+    let activeDraftHeaderTitle: String?
+    let hasClosedActiveSession: Bool
+
+    init(
+        thread: AgentThreadRecord?,
+        layoutMode: AgentWorkspaceLayoutMode,
+        chatWidthMode: AgentChatWidthMode,
+        hasClosePanel: Bool,
+        hasForkHandler: Bool,
+        changedFiles: [TurnChangedFile],
+        changedFilesAIState: AgentChangedFilesAITaskState,
+        showChangedFilesPopover: Bool,
+        activeDraftID: UUID? = nil,
+        activeDraftHasUserContent: Bool = false,
+        activeDraftHeaderTitle: String? = nil,
+        hasClosedActiveSession: Bool = false
+    ) {
+        self.threadID = thread?.id
+        self.title = thread?.title ?? ""
+        self.origin = thread?.origin
+        self.isNestedChildThread = thread?.isNestedChildThread ?? false
+        self.isPinned = thread?.isPinned ?? false
+        self.isMuted = thread?.isMuted ?? false
+        self.isStowed = thread?.isStowed ?? false
+        self.dailyResetKeepFirstTurnEnabled = thread?.dailyResetKeepFirstTurnEnabled ?? false
+        self.persistedTurnCount = thread?.persistedTurnCount ?? 0
+        self.isSettled = thread?.isSettled ?? false
+        self.isArchived = thread?.isArchived ?? false
+        self.isRunning = thread?.isRunning ?? false
+        self.showsUnreadIndicator = thread?.showsUnreadIndicator ?? false
+        self.dotIndicatorPhase = (thread?.isRunning == true) ? thread.map { AlmaDotIndicatorPhase.resolve(for: $0) } : nil
+        self.latestTurnStatus = thread?.latestTurnStatus
+        self.pendingInputKind = thread?.pendingInputKind
+        self.hasPersistedTurns = thread?.hasPersistedTurns ?? false
+        self.worktreePath = thread?.worktreePath
+        self.repoRootPath = thread?.repoRootPath
+        self.layoutMode = layoutMode
+        self.chatWidthMode = chatWidthMode
+        self.hasClosePanel = hasClosePanel
+        self.hasForkHandler = hasForkHandler
+        self.changedFiles = changedFiles
+        self.changedFilesAIState = changedFilesAIState
+        self.showChangedFilesPopover = showChangedFilesPopover
+        self.activeDraftID = activeDraftID
+        self.activeDraftHasUserContent = activeDraftHasUserContent
+        self.activeDraftHeaderTitle = activeDraftHeaderTitle
+        self.hasClosedActiveSession = hasClosedActiveSession
+    }
+}
+
+private struct AgentWorkspaceThreadHeaderBar: View, Equatable {
+    let viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord?
+    let snapshot: AgentThreadHeaderSnapshot
+    @Binding var showChangedFilesPopover: Bool
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.viewModel === rhs.viewModel && lhs.snapshot == rhs.snapshot
+    }
+
+    var body: some View {
+        let changedFiles = snapshot.changedFiles
+        GlassGroup(spacing: 5) {
+            HStack(spacing: 5) {
+                AgentThreadSwitcherMenu(viewModel: viewModel, currentThread: thread)
+
+                if !changedFiles.isEmpty {
+                    AgentChangedFilesPopoverButton(
+                        files: changedFiles,
+                        aiState: snapshot.changedFilesAIState,
+                        isThreadRunning: snapshot.isRunning,
+                        isPresented: $showChangedFilesPopover,
+                        onOpenDiff: { file in
+                            let scope = TurnChangesScope(
+                                title: L("Session Changes", "会话变更"),
+                                files: changedFiles,
+                                repoRootPath: snapshot.worktreePath ?? snapshot.repoRootPath
+                            )
+                            viewModel.onOpenTurnChangedFileDiff?(file, scope)
+                        },
+                        onAICommit: thread.map { currentThread in
+                            { viewModel.onAICommitChangedFiles?(currentThread.id, changedFiles) }
+                        },
+                        onGenerateCommitMessage: thread.map { currentThread in
+                            { viewModel.onGenerateChangedFilesCommitMessage?(currentThread.id, changedFiles) }
+                        },
+                        onReview: thread.map { currentThread in
+                            { preset in viewModel.onReviewChangedFiles?(currentThread.id, changedFiles, preset) }
+                        },
+                        onManageReviewPrompts: {
+                            viewModel.onOpenSettingsTab?(SettingsTab.ai.rawValue)
+                        },
+                        onOpenReviewResult: thread.map { currentThread in
+                            { viewModel.onOpenChangedFilesReview?(currentThread.id) }
+                        },
+                        onOpenCommitMessageEditor: thread.map { currentThread in
+                            { viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: currentThread.id) }
+                        },
+                        onPopoverOpened: thread.map { currentThread in
+                            { viewModel.onChangedFilesPopoverOpened?(currentThread.id, changedFiles) }
+                        }
+                    )
+                }
+
+                if let thread {
+                    let aiState = snapshot.changedFilesAIState
+                    if !aiState.isIdle {
+                        AgentChangedFilesAIStatusBadges(
+                            threadID: thread.id,
+                            state: aiState,
+                            onOpenReviewResult: {
+                                viewModel.onOpenChangedFilesReview?(thread.id)
+                            },
+                            onOpenCommitMessageEditor: {
+                                viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: thread.id)
+                            },
+                            onOpenRunningReview: {
+                                viewModel.onOpenChangedFilesReview?(thread.id)
+                            },
+                            onCancelCommitMessage: {
+                                viewModel.onCancelChangedFilesCommitMessage?(thread.id)
+                            },
+                            onCancelAICommit: {
+                                viewModel.onCancelChangedFilesAICommit?(thread.id)
+                            },
+                            onDismissReviewState: {
+                                viewModel.updateChangedFilesAIState(for: thread.id) { $0.review = .idle }
+                            },
+                            onDismissCommitMessageState: {
+                                viewModel.updateChangedFilesAIState(for: thread.id) { $0.commitMessage = .idle }
+                            },
+                            onDismissAICommitState: {
+                                viewModel.updateChangedFilesAIState(for: thread.id) { $0.aiCommit = .idle }
+                            }
+                        )
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if let thread {
+                    if !snapshot.isNestedChildThread {
+                        Button {
+                            viewModel.onPinThread?(thread.id, !snapshot.isPinned)
+                        } label: {
+                            Image(systemName: snapshot.isPinned ? "pin.fill" : "pin")
+                                .font(.ui(size: 10.5, weight: .medium))
+                                .foregroundStyle(snapshot.isPinned ? Color.difAccent : Color.difText2)
+                                .frame(width: UI.s(22), height: UI.s(22))
+                                .liquidGlassControl(snapshot.isPinned ? .accent : .neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(
+                            snapshot.isPinned
+                                ? L("Unpin Thread", "取消置顶")
+                                : L("Pin Thread", "置顶会话")
+                        )
+
+                        AgentThreadMuteAndDailyResetToolbarControls(viewModel: viewModel, thread: thread)
+                    }
+
+                    Button {
+                        viewModel.onSetThreadSettled?(thread.id, !snapshot.isSettled)
+                    } label: {
+                        Image(systemName: snapshot.isSettled ? "checkmark.circle.fill" : "tray.and.arrow.down")
+                            .font(.ui(size: 11, weight: .medium))
+                            .foregroundStyle(snapshot.isSettled ? Color.difAdded : Color.difText2)
+                            .frame(width: UI.s(22), height: UI.s(22))
+                            .liquidGlassControl(snapshot.isSettled ? .accent : .neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(
+                        snapshot.isSettled
+                            ? L("Reopen Thread (Mark Active)", "重新标记为待处理")
+                            : L("Settle Thread (Done for Now)", "标记为已收尾")
+                    )
+
+                    if !AppEnvironment.isAppStore && snapshot.origin != .subagent && !snapshot.isArchived {
+                        AgentSessionShareToolbarButton(viewModel: viewModel, thread: thread, compact: true)
+                    }
+
+                    if snapshot.layoutMode != .rightPane,
+                       snapshot.hasPersistedTurns,
+                       let origin = snapshot.origin,
+                       AgentWorkspaceViewModel.supportsForking(origin: origin),
+                       let onForkThread = viewModel.onForkThread {
+                        Button {
+                            onForkThread(thread.id)
+                        } label: {
+                            Image(systemName: "arrow.branch")
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(Color.difText2)
+                                .frame(width: UI.s(22), height: UI.s(22))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Fork Thread", "分叉会话"))
+                    }
+
+                    AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
+                }
+
+                Button {
+                    viewModel.onCreateThread?(.chat)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.difText2)
+                        .frame(width: UI.s(22), height: UI.s(22))
+                        .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("New Thread", "新建会话"))
+
+                AgentTimelineStyleSwitcher()
+
+                if snapshot.layoutMode != .rightPane {
+                    AgentChatWidthSwitcher(
+                        currentMode: snapshot.chatWidthMode,
+                        onSelect: { mode in
+                            viewModel.chatWidthMode = mode
+                            viewModel.onChangeChatWidthMode?(mode)
+                        }
+                    )
+                }
+
+                AgentLayoutModeSwitcher(
+                    currentMode: snapshot.layoutMode,
+                    onSelect: { mode in
+                        viewModel.layoutMode = mode
+                        viewModel.onChangeLayoutMode?(mode)
+                    }
+                )
+
+                if let onClose = viewModel.onClosePanel {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.ui(size: 10, weight: .bold))
+                            .foregroundStyle(Color.difText2)
+                            .frame(width: UI.s(20), height: UI.s(20))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Close Agent Pane", "关闭 Agent 面板"))
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
     }
 }
 
@@ -5487,6 +5704,7 @@ struct AgentComposerWorkspaceControls: View {
                         viewModel.onRefreshProviderQuota?(instance.id, true)
                     }
                 )
+                .nativePopoverContent()
             }
         }
     }
@@ -5959,30 +6177,40 @@ struct AgentThreadContextMenuItems: View {
 }
 
 /// Grouped thread switcher menu separating Pinned, Active (Unsettled), and Settled threads.
+/// Reads pre-sorted `sidebarActiveThreads` / `sidebarSettledThreads` summaries so 30Hz streaming
+/// turn-body deltas never re-evaluate or re-sort the full `threads` array.
 struct AgentThreadSwitcherMenu: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let currentThread: AgentThreadRecord?
 
     var body: some View {
         let drafts = viewModel.visibleDraftThreads
-        let visible = viewModel.visibleThreads
-        var pinned: [AgentThreadRecord] = []
-        var active: [AgentThreadRecord] = []
-        var settled: [AgentThreadRecord] = []
+        let activeSummaries = viewModel.sidebarActiveThreads
+        let settledSummaries = viewModel.sidebarSettledThreads
+        var pinned: [SidebarThreadSummary] = []
+        var active: [SidebarThreadSummary] = []
+        var settled: [SidebarThreadSummary] = []
         pinned.reserveCapacity(4)
-        active.reserveCapacity(visible.count)
-        settled.reserveCapacity(visible.count)
-        for item in visible {
+        active.reserveCapacity(activeSummaries.count)
+        settled.reserveCapacity(settledSummaries.count)
+        for item in activeSummaries where !item.isPromotedOrphanChild {
             if item.isPinned {
                 pinned.append(item)
-            } else if !item.isNestedChildThread {
-                if item.isSettled {
-                    settled.append(item)
-                } else {
-                    active.append(item)
-                }
+            } else {
+                active.append(item)
             }
         }
+        for item in settledSummaries where !item.isPromotedOrphanChild {
+            if item.isPinned {
+                pinned.append(item)
+            } else {
+                settled.append(item)
+            }
+        }
+        if pinned.count > 1 {
+            pinned.sort(by: ThreadSortOrder.standard)
+        }
+        let hasAnyThreads = !pinned.isEmpty || !active.isEmpty || !settled.isEmpty
 
         return Menu {
             if !drafts.isEmpty {
@@ -6042,7 +6270,7 @@ struct AgentThreadSwitcherMenu: View {
                 }
             }
 
-            if !visible.isEmpty {
+            if hasAnyThreads {
                 Divider()
             }
 
@@ -6134,7 +6362,7 @@ struct AgentThreadSwitcherMenu: View {
         .difHelp(L("Switch or create agent threads", "切换或新建 Agent 会话"))
     }
 
-    private func threadMenuRow(_ item: AgentThreadRecord) -> some View {
+    private func threadMenuRow(_ item: SidebarThreadSummary) -> some View {
         let iconName: String = if item.isRunning {
             "bolt.horizontal.circle.fill"
         } else if item.isPinned {
@@ -6263,6 +6491,7 @@ struct AgentThreadActionsMenu: View {
         .difHelp(L("Thread Actions", "会话操作"))
         .popover(isPresented: $showRenamePopover, arrowEdge: .bottom) {
             renameThreadPopover
+                .nativePopoverContent()
         }
     }
 
@@ -6723,7 +6952,7 @@ struct AgentChangedFilesPopoverButton: View {
         .difHelp(L("Modified files across this thread (+\(totalAdded) -\(totalDeleted))", "本会话已修改文件 (+\(totalAdded) -\(totalDeleted))"))
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             popoverContent(totalAdded: totalAdded, totalDeleted: totalDeleted)
-                .modifier(LiquidGlassPopoverSurfaceModifier())
+                .nativePopoverContent(clearBackground: true)
                 .onAppear {
                     isReviewPromptPickerExpanded = false
                     onPopoverOpened?()
@@ -7024,16 +7253,6 @@ struct AgentChangedFilesPopoverButton: View {
         blockedByRunningThread
             ? L("Available after the current turn finishes", "当前轮次完成后可用")
             : normalText
-    }
-}
-
-private struct LiquidGlassPopoverSurfaceModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 15.0, *) {
-            content.presentationBackground(.clear)
-        } else {
-            content
-        }
     }
 }
 
@@ -19818,6 +20037,7 @@ struct AgentComposerPanel: View {
                                 viewModel.composerFocusToken += 1
                             }
                         )
+                        .nativePopoverContent()
                     }
 
                     HStack(spacing: 6) {
@@ -20694,6 +20914,7 @@ struct AgentComposerPanel: View {
                 usedFraction: usedFraction,
                 ringColor: usedFraction == nil ? Color.difText3 : ringColor
             )
+            .nativePopoverContent()
         }
     }
 
@@ -21430,7 +21651,7 @@ private struct AgentAutoReviewControl: View {
                 }
                 .frame(width: 316)
                 .popupPanel(cornerRadius: 12)
-                .modifier(LiquidGlassPopoverSurfaceModifier())
+                .nativePopoverContent(clearBackground: true)
             }
         }
         .padding(2)
@@ -22540,6 +22761,7 @@ struct AgentSideChatDrawer: View {
                         sideFocusToken += 1
                     }
                 )
+                .nativePopoverContent()
             }
             .frame(height: sideEditorHeight)
             .animation(.almaEaseOut(duration: 0.18), value: sideEditorHeight)

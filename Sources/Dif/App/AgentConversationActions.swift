@@ -119,10 +119,11 @@ extension AppStore {
     func groupingThread(for sessionID: UUID? = nil, in project: Project) -> AgentThreadRecord? {
         let projectPath = project.url.path
         let projectID = project.id
+        let groupingThreads = agentWorkspace.groupingThreads
         let targetSessionID = sessionID ?? project.activeGroupSessionID
         if let targetSessionID {
             var exact: AgentThreadRecord?
-            for thread in agentWorkspace.threads where thread.origin == .grouping {
+            for thread in groupingThreads {
                 guard Self.readOnlyThread(thread, belongsToProjectID: projectID, projectPath: projectPath),
                       thread.groupingMetadata?.sessionID == targetSessionID else {
                     continue
@@ -134,11 +135,11 @@ extension AppStore {
             if let exact { return exact }
         }
         if let activeID = project.activeGroupingThreadID,
-           let matched = agentWorkspace.threads.first(where: { $0.id == activeID }) {
+           let matched = groupingThreads.first(where: { $0.id == activeID }) {
             return matched
         }
         var latest: AgentThreadRecord?
-        for thread in agentWorkspace.threads where thread.origin == .grouping {
+        for thread in groupingThreads {
             guard Self.readOnlyThread(thread, belongsToProjectID: projectID, projectPath: projectPath) else {
                 continue
             }

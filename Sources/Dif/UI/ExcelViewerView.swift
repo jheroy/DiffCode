@@ -860,6 +860,7 @@ private struct ExcelToolbar: View {
                     .help(L("Show or hide columns in the current sheet", "显示或隐藏当前工作表的列"))
                     .popover(isPresented: $showColumnsPopover, arrowEdge: .bottom) {
                         ExcelColumnsFilterPopover(state: state)
+                            .nativePopoverContent()
                     }
                 }
 
